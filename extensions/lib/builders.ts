@@ -1,6 +1,7 @@
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { isolatedCheck } from "./isolated-check";
 import { containsSensitiveText } from "./swarm-safety";
 
 const builder = "swarm-builder";
@@ -13,6 +14,7 @@ const gateway = "https://api.inference.boundless.network/v1";
 const tools = { read: true, grep: true, glob: true, edit: true, write: true, bash: true, wait: true };
 const itemFields = { agent: true, name: true, task: true, steps: true, solutionSpace: true, isolated: true, wake: true, i: true };
 const batchFields = { context: true, tasks: true, wake: true, i: true };
+const checkFields = { command: true, timeout: true, i: true };
 const protectedNames = [".git", ".omp", ".o2", ".env", ".env.*", ".ssh", ".aws", ".gnupg", ".netrc", ".npmrc", "log", "logs"];
 const protectedSuffixes = ["*.log", "*.db", "*.sqlite", "*.sqlite3"];
 const protectedSegment = new RegExp(`^(?:${[...protectedNames, ...protectedSuffixes].map(name => name.replaceAll(".", "\\.").replaceAll("*", ".*")).join("|")})$`, "i");
@@ -63,6 +65,7 @@ function nativeTool(pi: ExtensionAPI, name: string): boolean {
 // These scalar reads do not change config or reconstruct it from on-disk layers.
 interface SettingsReader {
   rawValue(setting: { segments: string[]; definition: object }): unknown;
+  grantAuthority?(): SettingsReader;
 }
 
 async function liveSettings(cwd: string): Promise<SettingsReader> {
@@ -83,20 +86,68 @@ async function workspacePolicy(cwd: string): Promise<boolean> {
     Bun.which(process.platform === "win32" ? command.replaceAll("\\", "/") : command) !== null;
 }
 
-async function isOvnfsWorkspace(ctx: ExtensionContext): Promise<boolean> {
+interface OvnfsWorkspace {
+  root: string;
+  gitdir: string;
+}
+
+async function ovnfsWorkspace(ctx: ExtensionContext): Promise<OvnfsWorkspace | undefined> {
   // OMP names the checkout after this child; ovnfs writes that name into its private git config.
   const { cwd, agent } = ctx;
   const name = basename(cwd);
   const stem = agent.id.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 40);
-  if (name.slice(0, -7) !== `omp-${stem || "task"}` || !/-[a-f0-9]{6}$/.test(name)) return false;
+  if (name.slice(0, -7) !== `omp-${stem || "task"}` || !/-[a-f0-9]{6}$/.test(name)) return;
   try {
-    const link = await readFile(join(cwd, ".git"), "utf8");
-    const gitdir = /^gitdir: (.+)$/.exec(link.trim())?.[1];
-    if (!gitdir) return false;
-    const config = await readFile(resolve(cwd, gitdir, "config"), "utf8");
+    const root = await realpath(cwd);
+    const marker = join(root, ".git");
+    if (basename(root) !== name || !(await lstat(marker)).isFile()) return;
+    const link = /^gitdir: (.+)$/.exec((await readFile(marker, "utf8")).trim())?.[1];
+    if (!link) return;
+    const gitdir = resolve(root, link);
+    const config = await readFile(join(gitdir, "config"), "utf8");
     const section = /^\s*\[ovnfs\][\t ]*\r?\n([^\[]*)/im.exec(config)?.[1];
-    return section !== undefined && /^\s*checkout\s*=\s*(\S+)\s*$/im.exec(section)?.[1] === name;
-  } catch { return false; }
+    if (section !== undefined && /^\s*checkout\s*=\s*(\S+)\s*$/im.exec(section)?.[1] === name) return { root, gitdir };
+  } catch { return; }
+}
+
+function hasRestrictiveBashPatterns(settings: SettingsReader): boolean {
+  const rules = settings.rawValue({ segments: ["bash", "patterns"], definition: {} });
+  return Array.isArray(rules) && rules.some(rule => {
+    const entry = record(rule);
+    const approval = typeof entry?.approval === "string" ? entry.approval.trim().toLowerCase() : undefined;
+    return typeof entry?.match === "string" && !!entry.match.trim() && (approval === "deny" || approval === "prompt");
+  });
+}
+
+function relativeBuilderTicket(input: Record<string, unknown>, cwd: string): Record<string, unknown> | undefined {
+  const root = resolve(cwd);
+  if (root === sep) return;
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Match a standalone path or the prefix of a path under this root, not
+  // a sibling checkout, URL component, or suffix of some other path.
+  const absolute = new RegExp(String.raw`(^|[\s"'\x60(\[{=,;|<>])` + escaped + String.raw`(?=$|[/\s"'\x60)\]},:;|<>])`, "g");
+  function revise(item: Record<string, unknown>, key: "task" | "context" | "steps"): Record<string, unknown> {
+    const before = item[key];
+    if (typeof before === "string") {
+      const after = before.replace(absolute, "$1.");
+      if (after !== before) return { ...item, [key]: after };
+    } else if (key === "steps" && Array.isArray(before)) {
+      const after = before.map(step => typeof step === "string" ? step.replace(absolute, "$1.") : step);
+      if (after.some((step, index) => step !== before[index])) return { ...item, steps: after };
+    }
+    return item;
+  }
+
+  const originalTasks = input.tasks;
+  if (Array.isArray(originalTasks)) {
+    const context = revise(input, "context");
+    const tasks = originalTasks.map((item: Record<string, unknown>) => revise(revise(item, "task"), "steps"));
+    if (tasks.some((item, index) => item !== originalTasks[index])) return { ...context, tasks };
+    if (context !== input) return context;
+  } else {
+    const task = revise(revise(input, "task"), "steps");
+    if (task !== input) return task;
+  }
 }
 
 function relativeTarget(path: string): boolean {
@@ -104,10 +155,9 @@ function relativeTarget(path: string): boolean {
     path.split("/").every(part => (part === "." || !/[. ]$/.test(part)) && !protectedSegment.test(part));
 }
 
-async function insideCheckout(root: string, authored: string): Promise<boolean> {
+async function insideCheckout(canonicalRoot: string, authored: string): Promise<boolean> {
   const path = authored.trim();
   if (!relativeTarget(path)) return false;
-  const canonicalRoot = await realpath(root);
   // Creation can name missing directories. Resolve the nearest existing ancestor,
   // but do not walk past a dangling symlink that native write could follow.
   for (let candidate = resolve(canonicalRoot, path); candidate !== canonicalRoot; candidate = dirname(candidate)) {
@@ -325,7 +375,7 @@ function blocked(reason: string): { block: true; reason: string } {
 
 export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContext) => boolean): void {
   const admitted = new Map<string, Set<number>>();
-  let workspace: Promise<boolean> | undefined;
+  let workspace: Promise<OvnfsWorkspace | undefined> | undefined;
   const clear = () => {
     admitted.clear();
     workspace = undefined;
@@ -339,7 +389,7 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
     if (event.toolName === "task" && admitted.has(event.toolCallId)) admitted.set(event.toolCallId, new Set());
   });
 
-  const verifiedWorkspace = (ctx: ExtensionContext) => workspace ??= isOvnfsWorkspace(ctx);
+  const verifiedWorkspace = (ctx: ExtensionContext) => workspace ??= ovnfsWorkspace(ctx);
 
   pi.on("tool_call", async (event, ctx) => {
     const input = event.input as Record<string, unknown>;
@@ -347,11 +397,30 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
       if (event.parentToolCallId !== undefined || !Object.hasOwn(tools, event.toolName) || !nativeTool(pi, event.toolName)) {
         return blocked("Use only the native tools allowed for this swarm builder.");
       }
-      if (!await verifiedWorkspace(ctx)) return blocked(isolation);
+      const checkout = await verifiedWorkspace(ctx);
+      if (!checkout) return blocked(isolation);
       if (!models.some(([id]) => canonical(ctx.model, id))) return blocked(unavailable);
       if (containsSensitiveText(input)) return blocked("Do not pass secret references or credentials to a swarm builder tool.");
+      const { root, gitdir } = checkout;
+      if (event.toolName === "bash") {
+        const { command, timeout } = input;
+        if (Object.keys(input).some(key => !Object.hasOwn(checkFields, key)) ||
+          typeof command !== "string" || !command.trim() || command.includes("\0") ||
+          (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0))) {
+          return blocked("Run a finite local check with only a command and optional positive timeout; no services or PTY.");
+        }
+        const settings = await liveSettings(ctx.cwd);
+        const authority = settings.grantAuthority?.();
+        // OMP approves the replacement input, not the original shell text.
+        // Do not hide explicit restrictions that would have matched that text.
+        if (hasRestrictiveBashPatterns(settings) || (authority && hasRestrictiveBashPatterns(authority))) {
+          return blocked("Builder shell checks are unavailable with explicit bash deny or prompt patterns.");
+        }
+        const wrapped = await isolatedCheck(root, gitdir, command);
+        return wrapped ? { input: timeout === undefined ? { command: wrapped } : { command: wrapped, timeout } }
+          : blocked("Builder shell checks require Linux Bubblewrap and /bin/bash. Use the native project tools instead.");
+      }
       if (event.toolName === "read" || event.toolName === "grep" || event.toolName === "glob") {
-        const root = await realpath(ctx.cwd);
         if (event.toolName === "read") {
           const path = await builderRead(root, input);
           if (!path) return blocked("Read a single existing, unprotected relative project file; put line ranges in its path.");
@@ -378,12 +447,9 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
         } else {
           targets = [];
         }
-        if (!targets.length || !(await Promise.all(targets.map(path => insideCheckout(ctx.cwd, path)))).every(Boolean)) {
+        if (!targets.length || !(await Promise.all(targets.map(path => insideCheckout(root, path)))).every(Boolean)) {
           return blocked("Builder edits require ordinary relative project paths inside the isolated checkout.");
         }
-      }
-      if (event.toolName === "bash" && (input.name !== undefined || input.ready !== undefined)) {
-        return blocked("Run a finite local check; a swarm builder must not start services.");
       }
       return;
     }
@@ -420,6 +486,8 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
     if (!allowed(ctx) || admitted.get(event.toolCallId) !== pending) return blocked(optIn);
     if (!selectors(ctx).length) return blocked(unavailable);
     for (let index = 0; index < items.length; index++) pending.add(index);
+    const revised = relativeBuilderTicket(input, ctx.cwd);
+    if (revised) return { input: revised };
   });
 
   pi.on("before_subagent_spawn", async (event, ctx) => {

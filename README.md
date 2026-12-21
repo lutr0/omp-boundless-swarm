@@ -1,6 +1,6 @@
 # Boundless Swarm for Oh My Pi
 
-Boundless Swarm 0.2.0 adds independent review, source-backed research, and isolated coding teams to your OMP session. The parent owns the task and the final judgment; the swarm provides evidence and challenges, not a vote or a proof.
+Boundless Swarm 0.2.1 adds independent review, source-backed research, and isolated coding teams to your OMP session. The parent owns the task and the final judgment; the swarm provides evidence and challenges, not a vote or a proof.
 
 ```text
 Use a swarm to compare the failure modes of these two queue designs.
@@ -80,9 +80,11 @@ Use `/ratchet swarm <objective>` to add independent challenges to native OMP Rat
 
 ### Isolated coding teams
 
-When you request implementation in trusted first-party code, the parent automatically delegates independent edits to native `swarm-builder` tasks where appropriate; a question or review does not authorize writers. Builders run in separate ovnfs checkouts with narrow file assignments and focused local tests. Enable `task.isolation.enabled`, use `isolation.backend: auto`, `task.isolation.apply: true`, and `task.isolation.merge: patch`, and make ovnfs available on `PATH` or via `ovnfs.path`. Missing isolation is not permission to retry in the parent checkout.
+When you request implementation in trusted first-party code, the parent automatically delegates independent edits to native `swarm-builder` tasks where appropriate; a question or review does not authorize writers. Builders run in separate ovnfs checkouts with narrow file assignments and focused local tests. The parent must give builders only checkout-relative target paths, never absolute paths in the parent checkout. Enable `task.isolation.enabled`, use `isolation.backend: auto`, `task.isolation.apply: true`, and `task.isolation.merge: patch`, and make ovnfs available on `PATH` or via `ovnfs.path`. Missing isolation is not permission to retry in the parent checkout.
 
-ovnfs separates checkout writes, **not** processes or host access. It is not a sandbox; normal OMP approvals still apply. OMP handles native patch application. The parent must inspect test results and what actually applied, preserve and reconcile conflicts without forcing a merge, then test and independently review the combined tree. Neither a worker report nor a clean application certifies a fix.
+Builder Bash requires Linux and Bubblewrap (`bwrap`). The wrapper disables networking and binds host files read-only; it is **not** a full sandbox and does not make host files confidential. Without a working wrapper, builder shell checks are blocked. Builders use native editing tools for source changes, never Bash to work around an edit denial. Normal OMP approvals still apply.
+
+OMP handles native patch application. The parent must inspect test results and what actually applied, preserve and reconcile conflicts without forcing a merge, then test and independently review the combined tree. Neither a worker report nor a clean application certifies a fix.
 
 ## Routing and data
 
@@ -103,6 +105,6 @@ The board has **Agents, Timeline, Routes, and Evidence** tabs. Routes shows a di
 
 ## Development
 
-With Bun and OMP on `PATH`, run `bun test tests/swarm.test.ts tests/persistent.test.ts` for native command and continuation coverage using disposable OMP homes and synthetic model responses. For the isolated edit/test/apply smoke, have ovnfs running and Git on `PATH`, then run `SWARM_NATIVE_SMOKE=1 bun test tests/builders.test.ts`.
+With Bun and OMP on `PATH`, run `bun test tests/swarm.test.ts tests/persistent.test.ts` for native command and continuation coverage using disposable OMP homes and synthetic model responses. For the isolated edit/test/apply smoke, use Linux with Bubblewrap installed, ovnfs running and Git on `PATH`, then run `SWARM_NATIVE_SMOKE=1 bun test tests/builders.test.ts`.
 
 To remove the OMP plugin, use `omp plugin uninstall omp-boundless-swarm` and start a new session.
