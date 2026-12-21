@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   runSwarm, validatePlan, WorkerFailure, type Event, type Hooks, type Member, type Plan, type Post, type Route, type Worker,
+  type WorkerStateEvent,
 } from "../extensions/lib/swarm-engine";
 
 const pair: Plan = {
@@ -84,31 +85,30 @@ test("only a member's packet and newly delivered posts enter its round, with exc
   for (const old of ["alice-opening", "alice-revised", "bob-challenge", "cara-opening"]) expect(summary).not.toContain(old);
 });
 
-test("plan validation rejects ambiguous labels and oversized evidence before worker startup", async () => {
+test("plan validation rejects ambiguous labels and invalid rounds before worker startup", async () => {
   for (const invalid of [
-    { ...pair, goal: " " }, { ...pair, goal: "x".repeat(8_001) },
-    { ...pair, rounds: 1 }, { ...pair, rounds: 5 }, { ...pair, rounds: 2.5 },
+    { ...pair, goal: " " }, { ...pair, rounds: 0 }, { ...pair, rounds: 2.5 },
     { ...pair, members: [pair.members[0]] },
     { ...pair, members: Array.from({ length: 9 }, (_, i) => ({ name: `A${i}`, focus: "Focus" })) },
     ...["ada", "3Ada", "Ada_2", "Ada\n", "Åda", "A".repeat(33)].map(name => ({
       ...pair, members: [pair.members[0], { name, focus: "Focus" }],
     })),
-    { ...pair, members: [pair.members[0], { name: "Bo", focus: "x".repeat(301) }] },
-    { ...pair, members: [pair.members[0], { name: "Bo", focus: "Focus", packet: "x".repeat(24_001) }] },
+    { ...pair, members: [pair.members[0], { name: "Bo", focus: " " }] },
   ]) expect(() => validatePlan(invalid)).toThrow();
 
   let opens = 0;
-  await expect(runSwarm({ ...pair, rounds: 9 }, {
+  await expect(runSwarm({ ...pair, rounds: Infinity }, {
     async open() { opens++; throw new Error("Unexpected worker startup"); },
     async route() { return { recipients: [] }; },
     emit() {},
-  }, new AbortController().signal)).rejects.toThrow("2 to 4 rounds");
+  }, new AbortController().signal)).rejects.toThrow("positive whole number");
   expect(opens).toBe(0);
 });
 
 test("failed or invalid routing never delivers, and worker lifecycle failures remain visible", async () => {
   const members = ["Missing", "Turn", "BadDirect", "WithError", "BadRoute", "ThrowRoute"].map(name => ({ name, focus: name }));
   const events: Event[] = [];
+  const states: WorkerStateEvent[] = [];
   const asked: string[] = [];
   const routed: [string, string[]][] = [];
   const finishes: [string, boolean][] = [];
@@ -135,6 +135,7 @@ test("failed or invalid routing never delivers, and worker lifecycle failures re
       throw new Error(privateError);
     },
     emit: event => events.push(event),
+    state: event => states.push(event),
   }, new AbortController().signal);
 
   expect(asked).toEqual(["Turn", "BadDirect", "WithError", "BadRoute", "ThrowRoute"]);
@@ -154,7 +155,42 @@ test("failed or invalid routing never delivers, and worker lifecycle failures re
   expect(summary).toContain("invalid recipients");
   expect(summary).toContain("Worker cleanup failed");
   expect(summary).not.toContain(privateError);
-  expect(JSON.stringify(events)).not.toContain(privateError);
+  expect(JSON.stringify([events, states])).not.toContain(privateError);
+  expect(states.filter(({ from }) => from === "Missing").map(({ round, state }) => [round, state])).toEqual([
+    [0, "queued"], [0, "failed"],
+  ]);
+  expect(states.filter(({ from }) => from === "Turn").map(({ round, state }) => [round, state])).toEqual([
+    [0, "queued"], [1, "running"], [1, "failed"],
+  ]);
+  expect(states.filter(({ from }) => from === "WithError").at(-1)?.state).toBe("complete");
+  expect(states.filter(({ from }) => from === "ThrowRoute").at(-1)?.state).toBe("failed");
+  expect(events.at(-1)).toMatchObject({ kind: "done", state: "complete", text: "Completed with 7 degraded conditions." });
+});
+
+test("worker state advances independently without publishing a post before the round settles", async () => {
+  const waiting = Promise.withResolvers<string>();
+  const reviewing = Promise.withResolvers<WorkerStateEvent>();
+  const events: Event[] = [];
+  const run = runSwarm({ ...pair, members: [
+    { ...pair.members[0], model: "test-alias" }, pair.members[1],
+  ] }, {
+    async open({ name }) {
+      return { async ask() { return name === "Ada" ? "Ada result" : waiting.promise; }, finish() {} };
+    },
+    async route() { throw new Error("Public routing should not run"); },
+    directedOnly: true,
+    emit: event => events.push(event),
+    state(event) {
+      if (event.from === "Ada" && event.state === "review") reviewing.resolve(event);
+    },
+  }, new AbortController().signal);
+
+  const review = await Promise.race([reviewing.promise, run.then(() => { throw new Error("Run ended without the review state"); })]);
+  expect(review).toMatchObject({ from: "Ada", round: 1, model: "test-alias", state: "review" });
+  expect(events.some(({ kind }) => kind === "post")).toBe(false);
+  waiting.resolve("Bo result");
+  expect(await run).toContain("Bo result");
+  expect(events.filter(({ kind }) => kind === "post").map(({ from }) => from)).toEqual(["Ada", "Bo"]);
 });
 
 test("later failures retain earlier conclusions and disappear from the next round's roster", async () => {
@@ -473,6 +509,7 @@ test("cancellation closes opened workers immediately and closes a late startup e
   const lateWorker = Promise.withResolvers<Worker>();
   const lateClosed = Promise.withResolvers<void>();
   const events: Event[] = [];
+  const states: WorkerStateEvent[] = [];
   const finished: [string, boolean][] = [];
   let turns = 0;
   const worker = (name: string): Worker => ({
@@ -490,6 +527,7 @@ test("cancellation closes opened workers immediately and closes a late startup e
     },
     async route() { return { recipients: [] }; },
     emit: event => events.push(event),
+    state: event => states.push(event),
   }, controller.signal);
   await entered.promise;
   controller.abort();
@@ -499,7 +537,10 @@ test("cancellation closes opened workers immediately and closes a late startup e
   await lateClosed.promise;
   expect(finished).toEqual([["Ada", true], ["Bo", true]]);
   expect(turns).toBe(0);
-  expect(events.at(-1)).toMatchObject({ kind: "done", text: "Cancelled." });
+  expect(states.map(({ from, round, state }) => [from, round, state])).toEqual([
+    ["Ada", 0, "queued"], ["Bo", 0, "queued"], ["Ada", 0, "cancelled"], ["Bo", 0, "cancelled"],
+  ]);
+  expect(events.at(-1)).toMatchObject({ kind: "done", state: "cancelled", text: "Cancelled." });
 });
 
 for (const phase of ["ask", "route"] as const) {
@@ -547,12 +588,12 @@ for (const phase of ["ask", "route"] as const) {
   });
 }
 
-test("continuous conversation stops at the default round cap and clips oversized posts", async () => {
+test("long posts survive routing, Unicode boundaries and final synthesis intact", async () => {
   const events: Event[] = [];
   const routed: [string, number][] = [];
-  const oversized = "overlong-evidence".repeat(130);
+  const oversized = "detailed-evidence".repeat(3000);
   const boundary = "x".repeat(1996);
-  await runSwarm(pair, {
+  const summary = await runSwarm(pair, {
     async open({ name }) {
       let turn = 0;
       return {
@@ -570,8 +611,10 @@ test("continuous conversation stops at the default round cap and clips oversized
   const posts = events.filter(event => event.kind === "post");
   expect(posts.map(post => post.round)).toEqual([1, 1, 2, 2, 3, 3]);
   for (const post of posts) {
-    expect(post.text).toBe(`${post.round} ${post.from === "Ada" ? oversized.slice(0, 1997) : boundary}…`);
+    expect(post.text).toBe(`${post.round} ${post.from === "Ada" ? oversized : `${boundary}😀z`}`);
   }
+  expect(summary).toContain(oversized);
+  expect(summary).toContain(`${boundary}😀z`);
   expect(events.filter(event => event.kind === "route").map(event => event.recipients)).toEqual([
     ["Bo"], ["Ada"], ["Bo"], ["Ada"],
   ]);

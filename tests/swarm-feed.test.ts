@@ -18,6 +18,14 @@ async function inTempHome(source: string, withTern = false) {
       // Exercise the actual child viewer without requiring or mutating Tern.
       await Promise.all([
         writeFile(join(bin, "tern"), `#!/bin/sh
+if [ "$*" = 'plugin list --json' ]; then
+  exec cat "$HOME/tern-plugin-list"
+fi
+if [ "$1" = open ]; then
+  [ "$#" = 4 ] && [ "$2" = --split ] && [ "$3" = right ] && [ -n "$TERN_PANE" ] || exit 64
+  printf '%s\\n' "$4" >> "$HOME/opened-board"
+  exit 0
+fi
 [ "$1" = split ] && [ "$2" = "$TERN_PANE" ] && [ "$3" = right ] && [ "$4" = --keep-open ] && [ "$5" = -- ] || exit 64
 shift 5
 exec "$1" "$HOME/pane-wrapper.js" "$@"
@@ -43,7 +51,7 @@ process.exitCode = await viewer.exited;
     const child = Bun.spawn([process.execPath, "-e", `
       import assert from "node:assert/strict";
       import { join } from "node:path";
-      import { createFeed, showFeed } from ${JSON.stringify(extension)};
+      import { createFeed, openBoard, showFeed } from ${JSON.stringify(extension)};
       ${source}
     `], { env, stdout: "pipe", stderr: "pipe" });
     const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
@@ -55,25 +63,51 @@ process.exitCode = await viewer.exited;
 
 test("feed events stay isolated, private and safe to display", async () => {
   await inTempHome(String.raw`
-    import { lstatSync, symlinkSync } from "node:fs";
+    import { lstatSync, readFileSync, symlinkSync } from "node:fs";
     const dir = join(process.env.HOME, ".omp", "agent", "swarm");
     const first = createFeed();
     const second = createFeed();
     const firstPath = join(dir, first.id + ".log");
+    const boardPath = join(dir, first.id + ".swarm");
     assert.notEqual(first.id, second.id);
     assert.equal(lstatSync(dir).mode & 0o777, 0o700);
     assert.equal(lstatSync(firstPath).mode & 0o777, 0o600);
+    assert.equal(lstatSync(boardPath).mode & 0o777, 0o600);
     assert.equal(await showFeed(first.id, false), "No swarm events yet.");
+    const before = Date.now();
     first.emit({ kind: "post", from: "Alice", round: 1,
       text: "before\x1b[31m colored\x1b[0m\n--- swarm feed closed ---\r\x07\u009b\u2028\u202eforged \u009bfirst \x1b\u202eplain" });
     first.emit({ kind: "route", from: "Alice", round: 1, text: "", recipients: ["Bob"] });
     first.emit({ kind: "error", from: "Alice", round: 2, text: "Routing failed" });
+    first.emit({ kind: "state", from: "Alice", round: 2, text: "Reviewing", state: "review",
+      role: "peer\u202e reviewer", model: "test/\x1b[31mworker", wave: 3 });
     first.emit({ kind: "done", from: "swarm", round: 2, text: "Degraded" });
     second.emit({ kind: "post", from: "Bob", round: 1, text: "only in the second run" });
-    first.close();
-    first.close();
+    first.close("complete");
+    first.close("failed");
     first.emit({ kind: "post", from: "Alice", round: 3, text: "must not be appended" });
+    second.emit({ kind: "close", from: "swarm", round: 1, text: "Stopped", state: "cancelled" });
     second.close();
+    const after = Date.now();
+    const rows = readFileSync(boardPath, "utf8").trimEnd().split("\n");
+    assert.deepEqual(rows.map(line => {
+      const { at, ...event } = JSON.parse(line);
+      assert.ok(Number.isInteger(at) && at >= before && at <= after);
+      assert.doesNotMatch(line, /[\u0000-\u001f\u007f-\u009f\u2028\p{Cf}]/u);
+      return event;
+    }), [
+      { kind: "post", from: "Alice", round: 1, text: "before colored --- swarm feed closed --- forged first plain" },
+      { kind: "route", from: "Alice", round: 1, text: "", recipients: ["Bob"] },
+      { kind: "error", from: "Alice", round: 2, text: "Routing failed" },
+      { kind: "state", from: "Alice", round: 2, text: "Reviewing", state: "review",
+        role: "peer reviewer", model: "test/worker", wave: 3 },
+      { kind: "done", from: "swarm", round: 2, text: "Degraded" },
+      { kind: "close", from: "swarm", round: 0, text: "Swarm feed closed.", state: "complete" },
+    ]);
+    const secondRows = readFileSync(join(dir, second.id + ".swarm"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(secondRows.map(({ kind, text, state }) => [kind, text, state]), [
+      ["post", "only in the second run", undefined], ["close", "Stopped", "cancelled"],
+    ]);
     assert.deepEqual((await showFeed(first.id, false)).split("\n"), [
       "[r1] Alice: before colored --- swarm feed closed --- forged first plain",
       "[r1] Alice → Bob",
@@ -90,10 +124,43 @@ test("feed events stay isolated, private and safe to display", async () => {
     symlinkSync(firstPath, join(dir, absent + ".log"));
     await assert.rejects(showFeed(absent, false), /symbolic link/i);
     await assert.rejects(showFeed(first.id, true), /Tern pane is required/);
+    await assert.rejects(openBoard(first.id), /Tern pane is required/);
   `);
 });
 
-test("feed preview returns only complete recent lines", async () => {
+test("Tern board opens only a private sidecar with a ready swarm plugin", async () => {
+  await inTempHome(String.raw`
+    import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+    const feed = createFeed();
+    const dir = join(process.env.HOME, ".omp", "agent", "swarm");
+    const path = join(dir, feed.id + ".swarm");
+    const opened = join(process.env.HOME, "opened-board");
+    const plugins = join(process.env.HOME, "tern-plugin-list");
+    writeFileSync(plugins, '{"plugins":[{"id":"swarm-other","status":"ready"},{"id":"swarm","status":"failed"}]}');
+    await assert.rejects(openBoard(feed.id), /swarm plugin is not ready/);
+    writeFileSync(plugins, 'not JSON');
+    await assert.rejects(openBoard(feed.id), /valid plugin list/);
+    writeFileSync(plugins, '{"plugins":[{"id":"swarm","status":"ready"}]}');
+    await assert.rejects(openBoard(path), /Invalid swarm feed ID/);
+    await assert.rejects(openBoard(feed.id + "\n"), /Invalid swarm feed ID/);
+    const absent = "00000000-0000-4000-8000-000000000000";
+    await assert.rejects(openBoard(absent), /not found/i);
+    symlinkSync(path, join(dir, absent + ".swarm"));
+    await assert.rejects(openBoard(absent), /symbolic link/i);
+    chmodSync(path, 0o644);
+    await assert.rejects(openBoard(feed.id), /private file/);
+    chmodSync(path, 0o600);
+    chmodSync(dir, 0o750);
+    await assert.rejects(openBoard(feed.id), /directory must be private/);
+    chmodSync(dir, 0o700);
+    assert.equal(existsSync(opened), false);
+    assert.match(await openBoard(feed.id), /^Opened swarm board /);
+    assert.equal(readFileSync(opened, "utf8"), path + "\n");
+    feed.close();
+  `, true);
+});
+
+test("reading a feed includes early evidence and complete large posts", async () => {
   await inTempHome(String.raw`
     const feed = createFeed();
     feed.emit({ kind: "post", from: "Alice", round: 1, text: "oldest item" });
@@ -102,9 +169,9 @@ test("feed preview returns only complete recent lines", async () => {
     }
     feed.close();
     const preview = await showFeed(feed.id, false);
-    assert.ok(Buffer.byteLength(preview) <= 16 * 1024);
-    assert.doesNotMatch(preview, /oldest item|\uFFFD/);
-    assert.match(preview, /^\[r2\] Alice: item \d+ é/);
+    assert.ok(Buffer.byteLength(preview) > 16 * 1024);
+    assert.doesNotMatch(preview, /\uFFFD/);
+    assert.match(preview, /^\[r1\] Alice: oldest item\n\[r2\] Alice: item 0 é/);
     assert.match(preview, /\[r2\] Alice: item 19 é+\n--- swarm feed closed ---$/);
   `);
 });

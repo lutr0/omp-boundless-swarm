@@ -1,21 +1,20 @@
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, writeFileSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import type { Event } from "./swarm-engine";
+import { dirname, join, resolve } from "node:path";
+import type { Event, TerminalState } from "./swarm-engine";
 
 export interface Feed {
   id: string;
   emit: (event: Event) => void;
-  close: () => void;
+  close: (state?: TerminalState) => void;
 }
 
 const FEED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const FEED_DIR = ".omp/agent/swarm";
 const CLOSED = "--- swarm feed closed ---";
-const RECENT_BYTES = 16 * 1024;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const ABANDONED_AFTER_MS = 10 * 60 * 1000;
 
@@ -64,18 +63,19 @@ function display(text: string): string {
   return plain.replace(/[\s\p{Cc}]+/gu, " ").trim();
 }
 
-function render(event: Event): string {
+function render(event: Event): string | undefined {
   const round = event.round > 0 ? `[r${event.round}] ` : "";
-  const from = display(event.from);
-  const text = display(event.text);
+  const { from, text } = event;
   switch (event.kind) {
     case "start": return `${round}START ${from}${text ? ` · ${text}` : ""}`;
     case "post": return `${round}${from}: ${text}`;
     case "route":
       if (!event.recipients?.length && text) return `${round}${from} · ${text}`;
-      return `${round}${from} → ${event.recipients?.map(display).join(", ") || "nobody"}${text ? ` · ${text}` : ""}`;
+      return `${round}${from} → ${event.recipients?.join(", ") || "nobody"}${text ? ` · ${text}` : ""}`;
     case "error": return `${round}ERROR ${from}: ${text}`;
     case "done": return `${round}DONE ${from}${text ? ` · ${text}` : ""}`;
+    case "state":
+    case "close": return undefined;
   }
 }
 
@@ -87,38 +87,71 @@ function assertPrivateDirectory(dir: string): void {
 }
 
 export function createFeed(): Feed {
-  const dir = join(homedir(), FEED_DIR);
+  const dir = resolve(homedir(), FEED_DIR);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   assertPrivateDirectory(dir);
   const id = randomUUID();
-  const fd = openSync(join(dir, `${id}.log`), "ax", 0o600);
+  const logPath = join(dir, `${id}.log`);
+  const log = openSync(logPath, "ax", 0o600);
+  let board: number;
+  try {
+    board = openSync(join(dir, `${id}.swarm`), "ax", 0o600);
+  } catch (error) {
+    try {
+      closeSync(log);
+    } finally {
+      unlinkSync(logPath);
+    }
+    throw error;
+  }
+
   let closed = false;
+  function emit({ kind, from, round, text, recipients, state, role, model, wave }: Event): void {
+    if (closed) return;
+    const row: Event & { at: number } = {
+      at: Date.now(), kind, from: display(from), round, text: display(text),
+      recipients: recipients?.map(display), state, role: role === undefined ? undefined : display(role),
+      model: model === undefined ? undefined : display(model), wave,
+    };
+    const ndjson = `${JSON.stringify(row)}\n`;
+    if (kind !== "close") {
+      const line = render(row);
+      if (line !== undefined) writeFileSync(log, `${line}\n`);
+      writeFileSync(board, ndjson);
+      return;
+    }
+
+    closed = true;
+    try {
+      writeFileSync(log, `${CLOSED}\n`);
+    } finally {
+      try {
+        writeFileSync(board, ndjson);
+      } finally {
+        try {
+          closeSync(log);
+        } finally {
+          closeSync(board);
+        }
+      }
+    }
+  }
   return {
     id,
-    emit(event) {
-      if (!closed) writeFileSync(fd, `${render(event)}\n`);
-    },
-    close() {
-      if (closed) return;
-      closed = true;
-      try {
-        writeFileSync(fd, `${CLOSED}\n`);
-      } finally {
-        closeSync(fd);
-      }
-    },
+    emit,
+    close: state => emit({ kind: "close", from: "swarm", round: 0, text: "Swarm feed closed.", state }),
   };
 }
 
-export async function showFeed(id: string, split: boolean): Promise<string> {
+function feedPath(id: string, extension: "log" | "swarm"): string {
   if (id.length !== 36 || !FEED_ID.test(id)) throw new Error("Invalid swarm feed ID");
-  const block = split ? process.env.TERN_PANE : undefined;
-  if (split && !block) throw new Error("A Tern pane is required for --split; omit --split to read the feed here");
-  const dir = join(homedir(), FEED_DIR);
-  const path = join(dir, `${id}.log`);
+  return resolve(homedir(), FEED_DIR, `${id}.${extension}`);
+}
+
+function openPrivateFeed(id: string, path: string): number {
   let fd: number;
   try {
-    assertPrivateDirectory(dir);
+    assertPrivateDirectory(dirname(path));
     fd = openSync(path, READ_FLAGS);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(`Swarm feed not found: ${id}`);
@@ -130,15 +163,20 @@ export async function showFeed(id: string, split: boolean): Promise<string> {
     if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid!()) {
       throw new Error("Swarm feed must be a private file owned by the current user");
     }
-    if (!block) {
-      // Read one byte past the bound to discard a potentially split first line.
-      const start = Math.max(0, stat.size - RECENT_BYTES - 1);
-      const bytes = Buffer.allocUnsafe(stat.size - start);
-      const length = readSync(fd, bytes, 0, bytes.length, start);
-      const firstNewline = bytes.subarray(0, length).indexOf(0x0a);
-      const text = bytes.toString("utf8", start ? (firstNewline < 0 ? length : firstNewline + 1) : 0, length).trimEnd();
-      return text || "No swarm events yet.";
-    }
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+export async function showFeed(id: string, split: boolean): Promise<string> {
+  const path = feedPath(id, "log");
+  const block = split ? process.env.TERN_PANE : undefined;
+  if (split && !block) throw new Error("A Tern pane is required for --split; omit --split to read the feed here");
+  const fd = openPrivateFeed(id, path);
+  try {
+    if (!block) return readFileSync(fd, "utf8").trimEnd() || "No swarm events yet.";
   } finally {
     closeSync(fd);
   }
@@ -152,4 +190,36 @@ export async function showFeed(id: string, split: boolean): Promise<string> {
   const [code, stderr] = await Promise.all([child.exited, child.stderr.text()]);
   if (code !== 0) throw new Error(`Could not open Tern swarm feed (exit ${code})${stderr ? `: ${display(stderr).slice(0, 500)}` : ""}`);
   return `Opened swarm feed ${id} in a Tern split.`;
+}
+
+export async function openBoard(id: string): Promise<string> {
+  const path = feedPath(id, "swarm");
+  if (!process.env.TERN_PANE) throw new Error("A Tern pane is required to open the swarm board");
+  const tern = Bun.which("tern");
+  if (!tern) throw new Error("Tern CLI is unavailable; use the text swarm feed instead");
+  const listing = Bun.spawn([tern, "plugin", "list", "--json"], {
+    stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const [listCode, stdout, listError] = await Promise.all([listing.exited, listing.stdout.text(), listing.stderr.text()]);
+  if (listCode !== 0) {
+    throw new Error(`Could not check Tern plugins (exit ${listCode})${listError ? `: ${display(listError).slice(0, 500)}` : ""}`);
+  }
+  let result: { plugins?: unknown } | null;
+  try {
+    result = JSON.parse(stdout);
+  } catch {
+    throw new Error("Tern did not return a valid plugin list");
+  }
+  if (!Array.isArray(result?.plugins)) throw new Error("Tern did not return a valid plugin list");
+  if (!result.plugins.some(plugin => plugin?.id === "swarm" && plugin.status === "ready")) {
+    throw new Error("Tern's swarm plugin is not ready; install or enable it, or use the text swarm feed instead");
+  }
+
+  closeSync(openPrivateFeed(id, path));
+  const child = Bun.spawn([tern, "open", "--split", "right", path], {
+    stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
+  const [code, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+  if (code !== 0) throw new Error(`Could not open Tern swarm board (exit ${code})${stderr ? `: ${display(stderr).slice(0, 500)}` : ""}`);
+  return `Opened swarm board ${id} in a Tern split.`;
 }

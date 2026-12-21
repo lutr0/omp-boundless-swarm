@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, UserMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
@@ -12,7 +12,23 @@ const completion = mock<(model: Model, context: Context, options: SimpleStreamOp
 mock.module("@oh-my-pi/pi-ai", () => ({ completeSimple: completion }));
 // Standalone Bun loads the module only after its host-only inference import is mocked.
 const { boundlessKey, openWorker, resolveWorker } = await import("../extensions/lib/swarm-worker");
-afterEach(() => completion.mockReset());
+const { createDecision } = await import("../extensions/lib/decision");
+
+const settings = ["OMP_SWARM_ROUTER", "OMP_SWARM_THRESHOLD", "OMP_SWARM_JEV_MODEL"] as const;
+const saved = new Map<string, string | undefined>();
+beforeEach(() => {
+  for (const key of settings) {
+    saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+});
+afterEach(() => {
+  completion.mockReset();
+  for (const [key, value] of saved) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
 
 function model(id: string, overrides: Partial<Model> = {}): Model {
   return { id, provider: "boundless", api: "openai-completions", baseUrl: gateway, ...overrides } as Model;
@@ -127,10 +143,14 @@ test("Hub receives actual prompt and billed reply, but its completion carries no
   const [, context, options] = completion.mock.calls[0]!;
   expect(context).toEqual({ messages: [{ role: "user", content: prompt, timestamp: expect.any(Number) }] });
   expect(options.toolChoice).toBe("none");
+  expect(options.maxTokens).toBeUndefined();
   const checkPayload = options.onPayload!;
-  expect(() => checkPayload({ model: deepseekId, max_tokens: options.maxTokens })).not.toThrow();
-  expect(() => checkPayload({ model: abliteratedId, max_tokens: options.maxTokens })).toThrow();
-  expect(() => checkPayload({ model: deepseekId })).toThrow();
+  expect(() => checkPayload({ model: abliteratedId })).toThrow();
+  for (const cap of [{}, { max_tokens: 1024 }, { max_completion_tokens: 4096 }]) {
+    const wire = { model: deepseekId, ...cap };
+    checkPayload(wire);
+    expect(wire).toEqual({ model: deepseekId });
+  }
   expect(h.transcript).toEqual([context.messages[0], reply]);
   worker.finish("A useful response");
   await expect(h.result).resolves.not.toContain("A useful response");
@@ -185,7 +205,8 @@ test("a length-limited reply retains billed usage but never returns its partial 
   completion.mockResolvedValue(reply);
   const worker = await openWorker(h.ctx, member, key, new AbortController().signal);
   await expect(worker.ask("packet", new AbortController().signal)).rejects.toThrow("output limit reached");
-  expect(h.transcript[1]).toMatchObject({ role: "assistant", stopReason: "length", usage });
+  expect(h.transcript[1]).toMatchObject({ role: "assistant", stopReason: "length", content: [], usage });
+  expect(completion).toHaveBeenCalledTimes(1);
   worker.finish("", true);
   await expect(h.result).rejects.toThrow("Swarm worker failed");
 });
@@ -202,4 +223,95 @@ test("a provider failure retains usage without exposing diagnostics or retrying 
   expect(JSON.stringify(h.transcript)).not.toContain(key);
   worker.finish(key, true);
   await expect(h.result).rejects.toThrow("Swarm worker failed");
+});
+
+test("Boundless judges use the selected authenticated model and only the post and non-sender focuses", async () => {
+  const judgeModel = model("moonshotai/kimi-k3.1-pro");
+  const h = harness({ available: [model(deepseekId), judgeModel] });
+  process.env.OMP_SWARM_ROUTER = "boundless/kimi";
+  process.env.OMP_SWARM_THRESHOLD = "0.82";
+  process.env.OMP_SWARM_JEV_MODEL = "ignored/invalid";
+  const signal = new AbortController().signal;
+  const decision = await createDecision(h.ctx, false, signal);
+  expect(decision.directedOnly).toBe(false);
+  expect(h.getKey).toHaveBeenCalledTimes(1);
+  expect(h.getKey).toHaveBeenCalledWith("boundless", undefined, expect.objectContaining({ baseUrl: gateway }));
+
+  const post = { from: "SenderIdentity", text: "Check cancellation boundaries", round: 1, goal: "private-goal" };
+  const candidates = [
+    { name: "SENDERIDENTITY", focus: "irrelevant sender focus" },
+    { name: "ContractIdentity", focus: "API design", packet: "private-packet", model: "private-model" },
+    { name: "ReviewIdentity", focus: "Cancellation", sourceIds: ["private-source"] },
+  ];
+  completion.mockResolvedValue(assistant({ model: judgeModel.id, content: [{ type: "text", text: "[0.81,0.82]" }] }));
+  await expect(decision.route(post, candidates, signal)).resolves.toEqual({ recipients: ["ReviewIdentity"] });
+  const [selected, context, options] = completion.mock.calls[0]!;
+  expect(selected).toBe(judgeModel);
+  expect(context.messages).toEqual([{
+    role: "user",
+    content: JSON.stringify({ post: post.text, focuses: ["API design", "Cancellation"] }),
+    timestamp: expect.any(Number),
+  }]);
+  expect(options.toolChoice).toBe("none");
+  expect(options.cacheRetention).toBe("none");
+  expect(() => options.onPayload!({ model: judgeModel.id, max_tokens: 1000, tools: [{}] })).toThrow("no-tools");
+  expect(h.ctx.startAgent).not.toHaveBeenCalled();
+});
+
+test("Boundless judging refuses an endpoint override without looking up credentials", async () => {
+  process.env.OMP_SWARM_ROUTER = "boundless/deepseek";
+  const h = harness({ available: [model(deepseekId, { baseUrl: "https://example.invalid/private-url" })] });
+  await expect(createDecision(h.ctx, false, new AbortController().signal))
+    .rejects.toThrow(/^The selected Boundless routing model is unavailable at the canonical Boundless endpoint\.$/);
+  expect(h.getKey).not.toHaveBeenCalled();
+  expect(completion).not.toHaveBeenCalled();
+});
+
+test("Boundless judges discard the whole batch on malformed, incomplete or failed replies", async () => {
+  process.env.OMP_SWARM_ROUTER = "boundless/deepseek";
+  const h = harness();
+  const signal = new AbortController().signal;
+  const decision = await createDecision(h.ctx, false, signal);
+  const post = { from: "Sender", text: "Check cancellation", round: 1 };
+  const peers = [{ name: "Review", focus: "Cancellation" }, { name: "Contract", focus: "Design" }];
+  const diagnostic = "fixture-provider-diagnostic";
+  const replies = [
+    ...[diagnostic, '[1,"0.9"]', "[1]", "[1,0,1]", "[1,1e400]", "[1,-0.01]"].map(text =>
+      assistant({ content: [{ type: "text", text }] })),
+    assistant({ stopReason: "length", content: [{ type: "text", text: "[1,1]" }] }),
+    assistant({ stopReason: "error", errorMessage: diagnostic }),
+    assistant({ content: [{ type: "text", text: "[1,1]" }, { type: "toolCall", id: "1", name: "tool", arguments: {} }] }),
+  ];
+  for (const reply of replies) {
+    completion.mockResolvedValueOnce(reply);
+    const route = await decision.route(post, peers, signal);
+    expect(route.recipients).toEqual([]);
+    expect(route.error).toMatch(/^Boundless routing /);
+    expect(route.error).not.toContain(diagnostic);
+  }
+  completion.mockRejectedValueOnce(new Error(diagnostic));
+  expect(await decision.route(post, peers, signal)).toEqual({ recipients: [], error: "Boundless routing request failed" });
+  expect(completion).toHaveBeenCalledTimes(replies.length + 1);
+});
+
+test("Boundless judges skip direct and no-peer posts and cancel stalled requests", async () => {
+  process.env.OMP_SWARM_ROUTER = "boundless/deepseek";
+  const h = harness();
+  const signal = new AbortController().signal;
+  const decision = await createDecision(h.ctx, false, signal);
+  const post = { from: "Sender", text: "Check cancellation", round: 1 };
+  const peers = [{ name: "Review", focus: "Cancellation" }];
+  expect((await decision.route({ ...post, to: "Review" }, peers, signal)).recipients).toEqual([]);
+  expect((await decision.route({ ...post, text: " @Review Check this" }, peers, signal)).recipients).toEqual([]);
+  expect(await decision.route(post, [{ name: "SENDER", focus: "Sender focus" }], signal)).toEqual({ recipients: [] });
+  expect(completion).not.toHaveBeenCalled();
+
+  const stalled = Promise.withResolvers<AssistantMessage>();
+  const controller = new AbortController();
+  completion.mockImplementationOnce(() => stalled.promise);
+  const pending = decision.route(post, peers, controller.signal);
+  controller.abort(new Error("private abort reason"));
+  expect(completion.mock.calls[0]![2].signal?.aborted).toBe(true);
+  expect(await pending).toEqual({ recipients: [], error: "Boundless routing cancelled" });
+  stalled.resolve(assistant({ content: [{ type: "text", text: "[1]" }] }));
 });

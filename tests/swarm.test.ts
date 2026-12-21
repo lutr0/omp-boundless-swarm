@@ -10,20 +10,32 @@ const plan: Plan = {
   members: [{ name: "Design", focus: "Compare costs" }, { name: "Review", focus: "Find a counterexample" }],
 };
 
-test("native /swarm enforces operator options, checks both providers, and prints local feeds", async () => {
+test("native swarm activation enforces operator options, checks both providers, and prints local feeds", async () => {
   const dir = await mkdtemp(join(tmpdir(), "omp-test-swarm-"));
   const receipts: string[] = [];
+  const keywordPrompts: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       if (!new URL(req.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
       const body: { model: string; messages: { role: string; content?: string | unknown[] }[] } = await req.json();
-      const last = body.messages.at(-1);
-      if (last?.role === "tool") receipts.push(JSON.stringify(last.content));
-      const prompt = last?.role === "user" ? JSON.stringify(last.content) : "";
-      const call = prompt.includes("two collection types");
-      const request = prompt.includes("fixture abliterated member") ? {
+      const result = body.messages.findLast(message => message.role === "tool");
+      let prompt: string | undefined;
+      if (result) {
+        receipts.push(JSON.stringify(result.content));
+      } else {
+        // Native notices can precede the request; the swarm notice after it quotes the goal.
+        let keyword = false;
+        for (const message of body.messages) {
+          const content = JSON.stringify(message.content ?? "");
+          if (content.includes("Swarm keyword:")) keyword = true;
+          else if (prompt === undefined && message.role === "user" && content.includes("two collection types")) prompt = content;
+        }
+        if (keyword) keywordPrompts.push(prompt ?? "");
+      }
+      const call = prompt !== undefined;
+      const request = prompt?.includes("fixture abliterated member") ? {
         ...plan, members: [{ ...plan.members[0], model: "abliterated" }, plan.members[1]],
       } : plan;
       const chunk = {
@@ -86,13 +98,17 @@ test("native /swarm enforces operator options, checks both providers, and prints
     expect(fromStdin.err).toContain("Use /swarm <goal> to explicitly request a Boundless swarm");
     expect(fromOptionValue.err).toContain("Use /swarm <goal> to explicitly request a Boundless swarm");
     expect(receipts).toEqual([]);
+    expect(keywordPrompts).toEqual([]);
 
     const feedDir = join(dir, ".omp/agent/swarm");
     let feedId: string | undefined;
-    for (const [prompt, expected, withBoundless, noFeed] of [
+    for (const [prompt, expected, withBoundless, noFeed, keyword] of [
       ["Compare two collection types without calling any other provider.", "Use /swarm <goal> to explicitly request a Boundless swarm"],
+      ["Compare two collection types using `swarm` as a label", "Use /swarm <goal> to explicitly request a Boundless swarm"],
+      ["Compare two collection types using this label:\n\n    swarm", "Use /swarm <goal> to explicitly request a Boundless swarm"],
       ["/forge-swarm", "Use /swarm <goal> to explicitly request a Boundless swarm"],
       ["/swarm Compare two collection types (fixture abliterated member, --abliterated).", "The abliterated model requires explicit operator opt-in", false, true],
+      ["orchestrate and swarm: Compare two collection types.", "Authenticated Boundless model unavailable", false, false, true],
       ["/swarm Compare two collection types.", "Authenticated Boundless model unavailable"],
       ["/swarm Compare two collection types.", "No TypeSafe credential is available in OMP.", true],
       [flagged, "No TypeSafe credential is available in OMP.", true],
@@ -110,10 +126,12 @@ test("native /swarm enforces operator options, checks both providers, and prints
           },
         } }));
       }
-      receipts.length = 0;
+      receipts.length = keywordPrompts.length = 0;
       const { out, err } = await run([prompt]);
-      const diagnostic = JSON.stringify({ prompt, receipts, out, err });
-      const receipt = receipts.join("\n");
+      const diagnostic = JSON.stringify({ prompt, receipts, keywordPrompts, out, err });
+      expect(keywordPrompts, diagnostic).toEqual(keyword ? [expect.stringContaining(prompt)] : []);
+      expect(receipts, diagnostic).toHaveLength(1);
+      const receipt = receipts[0]!;
       expect(receipt, diagnostic).toContain(expected);
       if (noFeed) expect(existsSync(feedDir), diagnostic).toBe(false);
       if (withBoundless) {

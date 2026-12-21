@@ -152,32 +152,26 @@ test("project anchors reject paths outside relative path:line syntax", () => {
   }
 });
 
-test("screening covers secret references and per-field bounds", () => {
+test("screening covers secret references in every kind of input", () => {
   const marker = "@s:" + "sample_reference";
   const plan = pair(["S1"], ["S1"]);
   const checked = new Investigation();
   expect(() => checked.prepare(plan, wave([s1], { question: marker }))).toThrow(/secret references/i);
   expect(() => checked.prepare(plan, wave([{ ...s1, excerpt: marker }]))).toThrow(/secret references/i);
   expect(() => checked.prepare(plan, wave([{ ...s1, anchor: `${s1.anchor}${marker}` }]))).toThrow(/secret references/i);
-  expect(() => checked.prepare(plan, wave([s1], { question: "q".repeat(501) }))).toThrow(/500 characters/i);
-  expect(() => checked.prepare(plan, wave([{ ...s1, anchor: `https://example.org/${"a".repeat(512)}` }]))).toThrow(/512 characters/i);
-  expect(() => checked.prepare(plan, wave([{ ...s1, excerpt: "a".repeat(2_001) }]))).toThrow(/2000 characters/i);
   checked.prepare(plan, wave([s1]));
   expect(() => checked.prepare(pair(["S1"], ["S2"]), wave([s2], { challenge: marker }))).toThrow(/secret references/i);
-  expect(() => checked.prepare(pair(["S1"], ["S2"]), wave([s2], { challenge: "q".repeat(501) }))).toThrow(/500 characters/i);
 });
 
-test("each wave bounds source count and each member bounds the actual serialized packet", () => {
+test("large evidence sets retain all assigned sources without exposing them to other members", () => {
   const sources = Array.from({ length: 17 }, (_, i) => ({
     id: `S${i + 1}`, anchor: s1.anchor, excerpt: `${i}: ${'"'.repeat(1_000)}`,
   }));
   const investigation = new Investigation();
   const ids = sources.slice(0, 16).map(source => source.id);
-  expect(() => investigation.prepare(pair(["S1"], ["S1"]), wave([]))).toThrow(/1 to 16/i);
-  expect(() => investigation.prepare(pair(ids, ["S17"]), wave(sources))).toThrow(/1 to 16/i);
-  expect(() => investigation.prepare(pair(ids, ["S1"]), wave(sources.slice(0, 16)))).toThrow(/24000 characters/i);
-
-  const prepared = investigation.prepare(pair(ids.slice(0, 8), ids.slice(8)), wave(sources.slice(0, 16)));
-  expect(prepared.fresh).toBe(16);
-  expect(JSON.parse(prepared.plan.members[1].packet!).sources).toEqual(sources.slice(8, 16));
+  expect(() => investigation.prepare(pair(["S1"], ["S1"]), wave([]))).toThrow(/at least one/i);
+  const prepared = investigation.prepare(pair(ids, ["S17"]), wave(sources));
+  expect(prepared.fresh).toBe(17);
+  expect(JSON.parse(prepared.plan.members[0].packet!).sources).toEqual(sources.slice(0, 16));
+  expect(JSON.parse(prepared.plan.members[1].packet!).sources).toEqual([sources[16]]);
 });
