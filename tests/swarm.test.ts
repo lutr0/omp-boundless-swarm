@@ -1,0 +1,144 @@
+import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { Plan } from "../extensions/lib/swarm-engine";
+
+const plan: Plan = {
+  goal: "Compare two collection types.",
+  members: [{ name: "Design", focus: "Compare costs" }, { name: "Review", focus: "Find a counterexample" }],
+};
+
+test("native /swarm enforces operator options, checks both providers, and prints local feeds", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "omp-test-swarm-"));
+  const receipts: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (!new URL(req.url).pathname.endsWith("/chat/completions")) return new Response(null, { status: 404 });
+      const body: { model: string; messages: { role: string; content?: string | unknown[] }[] } = await req.json();
+      const last = body.messages.at(-1);
+      if (last?.role === "tool") receipts.push(JSON.stringify(last.content));
+      const prompt = last?.role === "user" ? JSON.stringify(last.content) : "";
+      const call = prompt.includes("two collection types");
+      const request = prompt.includes("fixture abliterated member") ? {
+        ...plan, members: [{ ...plan.members[0], model: "abliterated" }, plan.members[1]],
+      } : plan;
+      const chunk = {
+        id: "chatcmpl-swarm-fixture", object: "chat.completion.chunk", created: 1, model: body.model,
+        choices: [{
+          index: 0,
+          delta: call ? { role: "assistant", tool_calls: [{
+            index: 0, id: "call_swarm", type: "function",
+            function: { name: "swarm", arguments: JSON.stringify(request) },
+          }] } : { role: "assistant", content: "Fixture done." },
+          finish_reason: call ? "tool_calls" : "stop",
+        }],
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+
+  try {
+    const root = resolve(import.meta.dir, "..");
+    await mkdir(join(dir, "commands"));
+    await writeFile(join(dir, "commands/forge-swarm.md"), [
+      "---",
+      "description: Fixture unrelated command",
+      "---",
+      "Boundless swarm request: Compare two collection types.",
+    ].join("\n"));
+    await writeFile(join(dir, "config.yml"), JSON.stringify({
+      modelRoles: { default: "fixture/parent" },
+      task: { completionProbe: false },
+      tools: { approvalMode: "yolo" },
+      memory: { backend: "off" },
+      autolearn: { enabled: false },
+    }));
+    const modelsPath = join(dir, "models.yml");
+    const fixture = {
+      type: "litellm", baseUrl: `${server.url}v1`, api: "openai-completions", apiKey: "fixture",
+      models: [{ id: "parent", name: "parent", reasoning: false, contextWindow: 128000, maxTokens: 4096 }],
+    };
+    await writeFile(modelsPath, JSON.stringify({ providers: { fixture } }));
+
+    const run = async (args: string[], stdin?: string) => {
+      const child = Bun.spawn([
+        "omp", "--allow-home", "--no-session", "--no-title", "--no-context-files", "--no-skills", "--no-rules", "--no-extensions",
+        "-e", join(root, "extensions/swarm.ts"), "--no-prewalk", "--no-lsp", "--model", "fixture/parent", "--wait-async", "-p", ...args,
+      ], {
+        cwd: dir, stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe",
+        signal: AbortSignal.timeout(8000),
+        env: { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: dir, OMP_LOCAL_AUTH: "1" },
+      });
+      const [exit, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+      expect(exit, JSON.stringify({ args, receipts, out, err })).toBe(0);
+      return { out, err };
+    };
+
+    const flagged = "/swarm --abliterated Compare two collection types (fixture abliterated member).";
+    const [fromStdin, fromOptionValue] = await Promise.all([
+      run([], flagged),
+      run(["--append-system-prompt", flagged], flagged),
+    ]);
+    expect(fromStdin.err).toContain("Use /swarm <goal> to explicitly request a Boundless swarm");
+    expect(fromOptionValue.err).toContain("Use /swarm <goal> to explicitly request a Boundless swarm");
+    expect(receipts).toEqual([]);
+
+    const feedDir = join(dir, ".omp/agent/swarm");
+    let feedId: string | undefined;
+    for (const [prompt, expected, withBoundless, noFeed] of [
+      ["Compare two collection types without calling any other provider.", "Use /swarm <goal> to explicitly request a Boundless swarm"],
+      ["/forge-swarm", "Use /swarm <goal> to explicitly request a Boundless swarm"],
+      ["/swarm Compare two collection types (fixture abliterated member, --abliterated).", "The abliterated model requires explicit operator opt-in", false, true],
+      ["/swarm Compare two collection types.", "Authenticated Boundless model unavailable"],
+      ["/swarm Compare two collection types.", "No TypeSafe credential is available in OMP.", true],
+      [flagged, "No TypeSafe credential is available in OMP.", true],
+    ] as const) {
+      if (withBoundless) {
+        await writeFile(modelsPath, JSON.stringify({ providers: {
+          fixture,
+          boundless: {
+            type: "litellm", baseUrl: "https://api.inference.boundless.network/v1", api: "openai-completions",
+            apiKey: "boundless-fixture",
+            models: [
+              "deepseek/deepseek-v4.1-flash-1214",
+              "boundless/deepseek-v4.1-flash-1214-abliterated",
+            ].map(id => ({ id, name: id, reasoning: false, contextWindow: 128000, maxTokens: 4096 })),
+          },
+        } }));
+      }
+      receipts.length = 0;
+      const { out, err } = await run([prompt]);
+      const diagnostic = JSON.stringify({ prompt, receipts, out, err });
+      const receipt = receipts.join("\n");
+      expect(receipt, diagnostic).toContain(expected);
+      if (noFeed) expect(existsSync(feedDir), diagnostic).toBe(false);
+      if (withBoundless) {
+        feedId = /Swarm feed: ([0-9a-f-]{36})/.exec(receipt)?.[1];
+        expect(feedId, diagnostic).toBeDefined();
+        const feed = Bun.file(join(feedDir, `${feedId}.log`));
+        expect(await feed.text(), diagnostic).not.toMatch(/^START /m);
+      }
+    }
+
+    const previewCommand = `/swarm-feed ${feedId}`;
+    const [preview, noFeed, jsonPreview, jsonError] = await Promise.all([
+      run([previewCommand]),
+      run(["/swarm-feed"]),
+      run(["--mode", "json", previewCommand]),
+      run(["--mode", "json", "/swarm-feed not-an-id"]),
+    ]);
+    expect(preview.out).toContain("ERROR Swarm: No TypeSafe credential is available in OMP.");
+    expect(noFeed.err).toContain("No swarm feed in this session.");
+    expect(jsonError.err).toContain("Invalid swarm feed ID");
+    for (const { out } of [jsonPreview, jsonError]) {
+      for (const line of out.split("\n").filter(Boolean)) JSON.parse(line);
+    }
+  } finally {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 66000);

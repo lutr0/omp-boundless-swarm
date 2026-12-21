@@ -1,0 +1,9 @@
+{
+  "name": "omp-boundless-swarm",
+  "version": "0.1.0",
+  "description": "Evidence-driven Boundless swarms with selective peer discussion for Oh My Pi",
+  "type": "module",
+  "files": ["extensions", "agents", "README.md"],
+  "omp": { "extensions": ["./extensions/swarm.ts"] },
+  "scripts": { "test": "bun test tests" }
+}
