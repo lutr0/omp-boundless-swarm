@@ -1,7 +1,7 @@
 schema = 1
 id = "swarm"
 name = "Swarm Board"
-version = "0.2.0"
+version = "0.2.1"
 description = "A live, read-only board for OMP swarm runs."
 icon = "diagram"
 service = "host.luau"

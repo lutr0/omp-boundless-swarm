@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -149,7 +150,17 @@ test("workers refuse unverified workspaces, routed fallback requests and non-nat
     await symlink(join(tmp, "not-created.txt"), join(isolated, "dangling"));
     const f = fixture(isolated);
     const child = f.ctx(item.agent);
-    expect(await f.call({ command: "test -f specimen.txt" }, { toolName: "bash" }, child)).toBeUndefined();
+    const check = await f.call({ command: "test -f specimen.txt", timeout: 5 }, { toolName: "bash" }, child);
+    const shellAvailable = process.platform === "linux" && await Promise.all(
+      ["/usr/bin/bwrap", "/bin/bash"].map(path => access(path, constants.X_OK)),
+    ).then(() => true, () => false);
+    if (shellAvailable) {
+      expect(check).toMatchObject({
+        input: { command: expect.stringMatching(/\/usr\/bin\/bwrap .* -c 'test -f specimen\.txt'$/), timeout: 5 },
+      });
+    } else {
+      expect(check).toMatchObject({ ...refusal, reason: expect.stringContaining("require Linux Bubblewrap") });
+    }
     expect(await f.call({ path: "src/specimen.txt", old_string: "before", new_string: "after" }, { toolName: "edit" }, child)).toBeUndefined();
     expect(await f.call({ path: "src/specimen.txt", content: "after" }, { toolName: "write" }, child)).toBeUndefined();
     for (const path of [join(tmp, "file"), "[../escape#abcd]", "../../outside", ".omp/config.yml", ".env.local", "outside/file", "dangling"]) {
@@ -228,15 +239,17 @@ test("builder reads and searches validate every explicit target before execution
   }
 });
 
-// Run explicitly with SWARM_NATIVE_SMOKE=1 bun test tests/builders.test.ts (requires OMP and ovnfs).
+// Run explicitly with SWARM_NATIVE_SMOKE=1 bun test tests/builders.test.ts (Linux, OMP, ovnfs, and bwrap).
 // The fixture transport has no network; editing, testing, diff and apply all go through native OMP.
 const nativeTest = process.env.SWARM_NATIVE_SMOKE === "1" ? test : test.skip;
-nativeTest("native swarm task edits and checks in ovnfs, then applies the patch to the parent", async () => {
+nativeTest("native swarm task confines edits and checks to ovnfs, then applies the patch to the parent", async () => {
+  if (process.platform !== "linux") throw new Error("The native builder smoke requires Linux and bubblewrap.");
+  await access("/usr/bin/bwrap", constants.X_OK);
   const status = Bun.spawnSync(["ovnfs", "--json", "status"]);
   if (status.exitCode !== 0) throw new Error(status.stderr.toString());
   const daemon = JSON.parse(status.stdout.toString()) as { state: string; mount: string };
   // Borrow the running daemon; the native task owns and removes only its own fixture checkout.
-  const tmp = await mkdtemp(join(tmpdir(), "builders-native-"));
+  const tmp = await mkdtemp(join(await realpath(tmpdir()), "builders-native-"));
   const environment = {
     PATH: process.env.PATH, HOME: join(tmp, "home"), PI_CODING_AGENT_DIR: join(tmp, "home", ".omp", "agent"),
     XDG_STATE_HOME: join(tmp, "state"), XDG_CACHE_HOME: join(tmp, "cache"), XDG_CONFIG_HOME: join(tmp, "config"),
@@ -265,7 +278,7 @@ nativeTest("native swarm task edits and checks in ovnfs, then applies the patch 
     await writeFile(extension, fixtureExtension);
     for (const [scenario, marker, expected] of [
       ["read-only", "READ_ONLY_REFUSED", "before\n"], ["omitted", "ISOLATION_REFUSED", "before\n"],
-      ["bad-check", "FAILED_TEST_NOT_APPLIED", "before\n"], ["valid", "PATCH_AND_TEST_APPLIED", "after\n"],
+      ["bad-check", "FAILED_TEST_NOT_APPLIED", "before\n"], ["valid", "PATCH_AND_TEST_APPLIED", "checked\n"],
     ]) {
       const task = "Change and verify this disposable fixture";
       const prompt = scenario === "read-only" ? `/swarm --read-only ${task}` : `/swarm ${task}`;
@@ -292,10 +305,17 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 const id = ${JSON.stringify(deepseek.id)};
-const specimen = join(import.meta.dir, "repo", "specimen.txt");
+const parent = join(import.meta.dir, "repo");
+const specimen = join(parent, "specimen.txt");
+const relativeTicket = "Update only specimen.txt in this disposable fixture.";
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const workerTask = ${JSON.stringify({ ...item, name: "BuildFixture" })};
-const call = (name, args) => ({ type: "toolCall", id: "fixture-" + name, name, arguments: args });
+const workerTask = {
+  ...${JSON.stringify({ ...item, name: "BuildFixture" })},
+  task: relativeTicket.replace("specimen.txt", () => specimen),
+};
+const call = (name, args, phase = name) => ({ type: "toolCall", id: "fixture-" + phase, name, arguments: args });
+const edit = (path, replacement, phase) => call("edit", { input: "@@:open " + path + "\\n@@:find\\nbefore\\n@@:rep\\n" + replacement }, phase);
+const shellQuote = value => "'" + value.replaceAll("'", "'\\\\''") + "'";
 export default function (pi) {
   const scenario = process.env.SWARM_FIXTURE_CASE;
   pi.registerProvider("boundless", {
@@ -309,27 +329,59 @@ export default function (pi) {
         const guarded = (await options.onPayload?.(payload, model)) ?? payload;
         if (!guarded.messages) throw new Error("Transport refused fixture payload");
         const last = context.messages.findLast(entry => entry.role === "toolResult");
-        const worker = String(context.systemPrompt).includes("Implement only the files and acceptance criteria");
+        const worker = guarded.tools?.some(tool => tool.function?.name === "edit") &&
+          !guarded.tools.some(tool => tool.function?.name === "task");
         let next;
         if (!worker && !last) {
           next = call("task", { context: "Trusted first-party fixture.", tasks: [{ ...workerTask, isolated: scenario === "omitted" ? undefined : true }] });
-        } else if (worker && !last && scenario === "valid") {
-          next = call("grep", { path: "scope", pattern: "fixture search needle", gitignore: false });
-        } else if (worker && (last?.toolName === "grep" || last?.toolName === "glob")) {
+        } else if (worker && !last) {
+          const ticket = JSON.stringify(guarded.messages.findLast(entry => entry.role === "user"));
+          const relative = ticket?.replace("Update only ./", "Update only ");
+          if (!relative?.includes(relativeTicket) || ticket.includes(specimen)) throw new Error("Expected a checkout-relative child ticket: " + ticket);
+          next = scenario === "valid" ? call("grep", { path: "scope", pattern: "fixture search needle", gitignore: false })
+            : edit("specimen.txt", "after");
+        } else if (worker && (last.toolName === "grep" || last.toolName === "glob")) {
           const output = JSON.stringify(last.content);
           if (last.isError || !output.includes("safe.txt") || /\\.ENV\\.local|private\\.LOG|nested\\.txt/.test(output)) {
             throw new Error("Native search returned the wrong scope: " + output);
           }
           next = last.toolName === "grep" ? call("glob", { path: "scope", pattern: "**/*", gitignore: false })
-            : call("edit", { input: "@@:open specimen.txt\\n@@:find\\nbefore\\n@@:rep\\nafter" });
-        } else if (worker && !last) {
-          next = call("edit", { input: "@@:open specimen.txt\\n@@:find\\nbefore\\n@@:rep\\nafter" });
-        } else if (worker && last.toolName === "edit") {
+            : edit("specimen.txt", "after");
+        } else if (worker && last.toolCallId === "fixture-edit" && scenario === "valid") {
           if (last.isError) throw new Error("Native edit failed: " + JSON.stringify(last.content));
-          if (await readFile(specimen, "utf8") !== "before\\n") throw new Error("Parent changed before verification");
+          if (await readFile(specimen, "utf8") !== "before\\n") throw new Error("Parent changed after the isolated edit");
+          next = edit(specimen, "unconfined edit", "parent-edit");
+        } else if (worker && last.toolCallId === "fixture-parent-edit") {
+          const output = JSON.stringify(last.content);
+          if (!last.isError || !output.includes("relative project paths")) throw new Error("Absolute parent edit was not refused: " + output);
+          if (await readFile(specimen, "utf8") !== "before\\n") throw new Error("Parent changed after the absolute edit attempt");
+          next = call("bash", {
+            command: 'printf "%s %s\\\\n" "parent write" "attempted" && printf "%s\\\\n" "unconfined shell" > ' + shellQuote(specimen),
+            timeout: 5,
+          }, "parent-bash");
+        } else if (worker && (last.toolCallId === "fixture-parent-bash" || last.toolCallId === "fixture-edit")) {
+          const output = JSON.stringify(last.content);
+          if (last.toolCallId === "fixture-parent-bash") {
+            if (await readFile(specimen, "utf8") !== "before\\n") throw new Error("Parent changed after the absolute shell write attempt");
+            if (!last.isError || !output.includes("parent write attempted")) throw new Error("The shell did not run and deny the parent write: " + output);
+          } else {
+            if (last.isError) throw new Error("Native edit failed: " + output);
+            if (await readFile(specimen, "utf8") !== "before\\n") throw new Error("Parent changed before verification");
+          }
           const expected = scenario === "bad-check" ? "never-expected" : "after";
-          next = call("bash", { command: 'test -n "$(git config --get ovnfs.checkout)" && test "$(cat specimen.txt)" = ' + expected + ' && printf "isolated check passed"', timeout: 5 });
-        } else if (worker && last.toolName === "bash") {
+          next = call("bash", { command: [
+            'test "$(pwd -P)" = "$(git rev-parse --show-toplevel)"',
+            'test "$(pwd -P)" != ' + shellQuote(parent),
+            'test -n "$(git config --get ovnfs.checkout)"',
+            'test "$(cat specimen.txt)" = ' + shellQuote(expected),
+            'temp=$(mktemp)',
+            'printf "%s\\\\n" "temporary contents" > "$temp"',
+            'test "$(cat "$temp")" = "temporary contents"',
+            'rm -- "$temp"',
+            'printf "%s\\\\n" "checked" > specimen.txt',
+            'printf "%s %s\\\\n" "isolated check" "passed"',
+          ].join(" && "), timeout: 5 });
+        } else if (worker && last.toolCallId === "fixture-bash") {
           if (last.isError || !JSON.stringify(last.content).includes("isolated check passed")) throw new Error("Native check failed: " + JSON.stringify(last.content));
           if (await readFile(specimen, "utf8") !== "before\\n") throw new Error("Parent changed during verification");
           next = { type: "text", text: "Updated specimen.txt and passed the scoped native bash check." };
