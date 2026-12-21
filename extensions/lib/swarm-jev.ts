@@ -5,7 +5,8 @@ import type { Member, Post, Route } from "./swarm-engine";
 const baseUrl = "https://api.typesafe.ai";
 const endpoint = `${baseUrl}/v1/systemone`;
 const timeoutMs = 10_000;
-const relevanceThreshold = 0.60;
+
+type JevSettings = { model: string; threshold: number };
 
 export function jevKey(ctx: ExtensionContext, signal: AbortSignal): Promise<string> {
   return lookupKey(ctx, "typesafe", baseUrl, "TypeSafe", signal);
@@ -15,7 +16,9 @@ function failure(reason: string): Route {
   return { recipients: [], error: `Jev routing ${reason}` };
 }
 
-export async function routePost(post: Post, candidates: Member[], key: string, signal: AbortSignal): Promise<Route> {
+export async function routePost(
+  post: Post, candidates: Member[], key: string, { model, threshold }: JevSettings, signal: AbortSignal,
+): Promise<Route> {
   if (signal.aborted) return failure("cancelled");
   if (post.to !== undefined || post.text.trimStart().startsWith("@")) {
     return failure("does not classify direct posts");
@@ -41,7 +44,7 @@ export async function routePost(post: Post, candidates: Member[], key: string, s
     const response = await fetch(endpoint, {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "jev-preview", state: post.text, questions }),
+      body: JSON.stringify({ model, state: post.text, questions }),
       redirect: "error",
       signal: requestSignal,
     });
@@ -57,7 +60,7 @@ export async function routePost(post: Post, candidates: Member[], key: string, s
       if (answer?.type !== "noul" || typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
         return failure("returned invalid scores");
       }
-      if (score >= relevanceThreshold) recipients.push(names[i]);
+      if (score >= threshold) recipients.push(names[i]);
     }
     return { recipients };
   } catch {

@@ -15,12 +15,11 @@ type ScopedSource = { scope: Scope; source: Source };
 type ScopeLedger = { questions: Set<string>; references: string[] };
 
 const sourceId = /^S[1-9][0-9]{0,7}$/;
-const maxPacket = 24_000;
 const projectPath = /^[\p{L}\p{M}\p{N}._@+ -]+$/u;
 
-function screenedText(value: unknown, max: number, label: string): string {
-  if (typeof value !== "string" || value.length > max || !value.trim()) {
-    throw new Error(`Research ${label} must be nonempty text of at most ${max} characters.`);
+function screenedText(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`Research ${label} must be nonempty text.`);
   }
   if (sensitiveText(value)) throw new Error("Research evidence must not contain secret references or credentials.");
   return value;
@@ -48,13 +47,13 @@ function readSource(input: Source, scope: Scope): Source {
   if (typeof input?.id !== "string" || !sourceId.test(input.id)) {
     throw new Error("Research source IDs must be S1-style positive numbers.");
   }
-  const anchor = screenedText(input.anchor, 512, "source anchor");
+  const anchor = screenedText(input.anchor, "source anchor");
   if (!(scope === "public" ? isPublicUrl(anchor) : projectAnchor(anchor))) {
     throw new Error(scope === "public"
       ? "Public research anchors must be credential-free HTTP(S) URLs with public hosts."
       : "Project research anchors must be safe relative path:line references.");
   }
-  return { id: input.id, anchor, excerpt: screenedText(input.excerpt, 2_000, "source excerpt") };
+  return { id: input.id, anchor, excerpt: screenedText(input.excerpt, "source excerpt") };
 }
 
 function mission(index: number, skeptic: boolean, followup: boolean): string {
@@ -77,14 +76,14 @@ export class Investigation {
     const scope = research?.scope;
     if (scope !== "public" && scope !== "project") throw new Error("Select one research scope: public or project.");
     const ledger = this.#scopes[scope];
-    const question = screenedText(research.question, 500, "question").trim();
+    const question = screenedText(research.question, "question").trim();
     const questionId = questionKey(question);
     if (!questionId) throw new Error("Research needs a substantive question.");
     const followup = ledger.questions.size !== 0;
     let challenge: string | undefined;
     let challengeId: string | undefined;
     if (followup) {
-      challenge = screenedText(research.challenge, 500, "follow-up challenge").trim();
+      challenge = screenedText(research.challenge, "follow-up challenge").trim();
       challengeId = questionKey(challenge);
       if (!challengeId || challengeId === questionId || ledger.questions.has(challengeId)) {
         throw new Error("A follow-up needs a new decision-changing challenge, not a repeated question or challenge.");
@@ -92,8 +91,8 @@ export class Investigation {
     } else if (research.challenge !== undefined) {
       throw new Error("The first wave in each research scope must start blind, without a challenge or provisional answer.");
     }
-    if (!Array.isArray(research.sources) || research.sources.length < 1 || research.sources.length > 16) {
-      throw new Error("A research wave needs 1 to 16 source excerpts.");
+    if (!Array.isArray(research.sources) || !research.sources.length) {
+      throw new Error("A research wave needs at least one source excerpt.");
     }
 
     const waveIds = new Set<string>();
@@ -145,9 +144,8 @@ export class Investigation {
       const skeptic = index === plan.members.length - 1;
       const focus = skeptic && !followup
         ? "Identify the strongest falsifier for the research question."
-        : screenedText(member.focus, 300, "member focus");
+        : screenedText(member.focus, "member focus");
       const packet = JSON.stringify({ scope, challenge, sources });
-      if (packet.length > maxPacket) throw new Error("A research packet exceeds 24000 characters; divide the assigned evidence across members.");
       return {
         name: member.name,
         ...(member.model === undefined ? {} : { model: member.model }),

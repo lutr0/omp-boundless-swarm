@@ -3,6 +3,7 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { jevKey, routePost } from "../extensions/lib/swarm-jev";
 
 const key = "fixture-typesafe-key";
+const settings = { model: "jev-preview", threshold: 0.60 };
 const privateDetail = "fixture-private-detail";
 const post = { from: "SenderIdentity", text: "The draft needs an invariant for cancellation.", round: 1 };
 const candidates = [
@@ -69,7 +70,7 @@ test.serial("batches relevance scores and delivers only to relevant non-senders"
     q0: { type: "noul", noul: 0.5999 }, q1: { type: "noul", noul: 0.60 }, q2: { type: "noul", noul: 1 },
   } }), async stub => {
     const screened = { ...post, goal: "fixture-private-goal" };
-    const route = await routePost(screened, candidates, key, new AbortController().signal);
+    const route = await routePost(screened, candidates, key, settings, new AbortController().signal);
     expect(route).toEqual({ recipients: ["ContractIdentity", "ReviewIdentity"] });
     expect(stub).toHaveBeenCalledTimes(1);
     const [url, options] = stub.mock.calls[0]!;
@@ -97,16 +98,16 @@ test.serial("batches relevance scores and delivers only to relevant non-senders"
 test.serial("keeps direct posts and posts without other candidates out of the classifier", async () => {
   await withFetch(async () => Response.json({}), async stub => {
     const signal = new AbortController().signal;
-    await routePost({ ...post, to: "ContractIdentity" }, candidates, key, signal);
-    await routePost({ ...post, text: `@ContractIdentity ${post.text}` }, candidates, key, signal);
-    expect(await routePost(post, [candidates[0]!], key, signal)).toEqual({ recipients: [] });
+    await routePost({ ...post, to: "ContractIdentity" }, candidates, key, settings, signal);
+    await routePost({ ...post, text: `@ContractIdentity ${post.text}` }, candidates, key, settings, signal);
+    expect(await routePost(post, [candidates[0]!], key, settings, signal)).toEqual({ recipients: [] });
     expect(stub).not.toHaveBeenCalled();
   });
 });
 
 test.serial("does not contact Jev without a TypeSafe credential", async () => {
   await withFetch(async () => Response.json({}), async stub => {
-    const route = await routePost(post, candidates, "", new AbortController().signal);
+    const route = await routePost(post, candidates, "", settings, new AbortController().signal);
     expect(route.recipients).toEqual([]);
     expect(route.error).toContain("TypeSafe credential");
     expect(stub).not.toHaveBeenCalled();
@@ -128,7 +129,7 @@ test.serial("fails the whole batch on any missing or invalid answer type or scor
     await withFetch(async () => new Response(
       `{"answers":{"q0":{"type":"noul","noul":1},"q1":${badAnswer},"q2":{"type":"noul","noul":0}}}`,
     ), async () => {
-      const route = await routePost(post, candidates, key, new AbortController().signal);
+      const route = await routePost(post, candidates, key, settings, new AbortController().signal);
       expect(route.recipients).toEqual([]);
       expect(route.error).toBeTruthy();
     });
@@ -144,7 +145,7 @@ test.serial("does not deliver or leak details on redirects, HTTP errors, invalid
   ];
   for (const response of failures) {
     await withFetch(response, async stub => {
-      const route = await routePost(post, candidates, key, new AbortController().signal);
+      const route = await routePost(post, candidates, key, settings, new AbortController().signal);
       expect(route.recipients).toEqual([]);
       expect(route.error).toBeTruthy();
       expect(route.error).not.toContain(privateDetail);
@@ -161,14 +162,14 @@ test.serial("avoids fetch when already aborted and cancels a request in flight",
     return promise;
   }, async stub => {
     const cancelled = AbortSignal.abort(privateDetail);
-    const skipped = await routePost(post, candidates, key, cancelled);
+    const skipped = await routePost(post, candidates, key, settings, cancelled);
     expect(skipped.recipients).toEqual([]);
     expect(skipped.error).toBeTruthy();
     expect(skipped.error).not.toContain(privateDetail);
     expect(stub).not.toHaveBeenCalled();
 
     const controller = new AbortController();
-    const pending = routePost(post, candidates, key, controller.signal);
+    const pending = routePost(post, candidates, key, settings, controller.signal);
     expect(stub).toHaveBeenCalledTimes(1);
     controller.abort(privateDetail);
     expect(stub.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);

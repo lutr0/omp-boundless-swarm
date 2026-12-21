@@ -1,4 +1,4 @@
-import { completeSimple, type Model, type UserMessage } from "@oh-my-pi/pi-ai";
+import { completeSimple, type Context, type Model, type UserMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { hasKey, lookupKey, waitOrAbort } from "./swarm-auth";
 import { WorkerFailure, type Member, type Worker } from "./swarm-engine";
@@ -15,10 +15,13 @@ const modelIds: Readonly<Record<string, string>> = {
   abliterated: "boundless/deepseek-v4.1-flash-1214-abliterated",
 };
 const startupMs = 10_000;
-const turnMs = 60_000;
-const maxTokens = 1024;
 
 type AgentTurn = Parameters<Parameters<NonNullable<ExtensionContext["startAgent"]>>[1]>[0];
+
+
+export function isBoundlessJudgeAlias(alias: string): boolean {
+  return alias !== "abliterated" && Object.hasOwn(modelIds, alias);
+}
 
 export function resolveWorker(ctx: ExtensionContext, alias = "deepseek"): Model {
   if (!Object.hasOwn(modelIds, alias)) throw new Error(`Unknown swarm model alias: ${alias}`);
@@ -41,13 +44,31 @@ function boundlessFetch(input: string | URL | Request, init?: RequestInit): Prom
   return fetch(input, { ...init, redirect: "error" });
 }
 
-function validatePayload(payload: unknown, modelId: string): void {
+function preparePayload(payload: unknown, modelId: string): void {
   const wire = payload as { model?: string; max_tokens?: number; max_completion_tokens?: number; tools?: unknown[] };
-  const cap = wire.max_completion_tokens ?? wire.max_tokens;
-  if (wire.model !== modelId || typeof cap !== "number" || !Number.isSafeInteger(cap) ||
-      cap <= 0 || cap > maxTokens || wire.tools?.length) {
-    throw new Error("The Boundless adapter could not enforce the selected model, output cap, and no-tools constraint.");
+  if (wire.model !== modelId || wire.tools?.length) {
+    throw new Error("The Boundless adapter could not enforce the selected model and no-tools constraint.");
   }
+  // The adapter may fill these from a catalog default even without a request cap.
+  delete wire.max_tokens;
+  delete wire.max_completion_tokens;
+}
+
+export async function completeBoundless(
+  model: Model, context: Context, key: string, signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const reply = await waitOrAbort(completeSimple(model, context, {
+    apiKey: key,
+    signal,
+    disableReasoning: true,
+    toolChoice: "none",
+    cacheRetention: "none",
+    fetch: boundlessFetch,
+    onPayload: payload => preparePayload(payload, model.id),
+  }), signal);
+  signal.throwIfAborted();
+  return reply;
 }
 
 export async function openWorker(ctx: ExtensionContext, member: Member, key: string, signal: AbortSignal): Promise<Worker> {
@@ -106,27 +127,14 @@ export async function openWorker(ctx: ExtensionContext, member: Member, key: str
       if (lifetime.aborted || turnSignal.aborted) throw new Error("Swarm worker turn cancelled.");
       if (busy) throw new Error("Swarm worker already has an active turn.");
       busy = true;
-      const timeout = AbortSignal.timeout(turnMs);
-      const request = AbortSignal.any([lifetime, turnSignal, timeout]);
+      const request = AbortSignal.any([lifetime, turnSignal]);
       try {
         const user: UserMessage = { role: "user", content: prompt, timestamp: Date.now() };
         turn.append(user);
         let reply;
         try {
-          request.throwIfAborted();
-          reply = await waitOrAbort(completeSimple(model, { messages: [user] }, {
-            apiKey: key,
-            signal: request,
-            maxTokens,
-            disableReasoning: true,
-            toolChoice: "none",
-            cacheRetention: "none",
-            fetch: boundlessFetch,
-            onPayload: payload => validatePayload(payload, model.id),
-          }), request);
-          request.throwIfAborted();
+          reply = await completeBoundless(model, { messages: [user] }, key, request);
         } catch {
-          if (timeout.aborted) throw new WorkerFailure(`Boundless turn timed out. (${model.id})`);
           if (request.aborted) throw new Error("Swarm worker turn cancelled.");
           throw new WorkerFailure(`Boundless inference failed. (${model.id})`);
         }
