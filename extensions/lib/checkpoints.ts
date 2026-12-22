@@ -13,12 +13,15 @@ type RecordEntry = {
   alternative: string;
   next: string;
   evidence: string[];
+  degraded?: boolean;
 };
 
 export type Handoff = {
   previous?: RecordEntry;
+  readPrevious?: boolean;
   current?: RecordEntry;
   sources?: Map<string, string>;
+  degraded?: boolean;
 };
 
 // Branch history, not the filesystem or another session, is the resume boundary.
@@ -32,9 +35,11 @@ export function lastCheckpoint(ctx: ExtensionContext): RecordEntry | undefined {
     const data = entry.data as RecordEntry | undefined;
     if (!data || !Array.isArray(data.evidence) || !data.evidence.length ||
         ![data.feedId, data.incumbent, data.alternative, data.next, data.verdict, ...data.evidence]
-          .every(value => typeof value === "string" && value.trim()) || !Number.isSafeInteger(data.wave)) return;
+          .every(value => typeof value === "string" && value.trim()) || !Number.isSafeInteger(data.wave) || data.wave < 1 ||
+        !["improved", "retained", "inconclusive", "blocked"].includes(data.verdict)) return;
     const { feedId, wave, verdict, incumbent, alternative, next, evidence } = data;
-    const saved = { feedId, wave, verdict, incumbent, alternative, next, evidence };
+    if (data.degraded !== undefined && typeof data.degraded !== "boolean") return;
+    const saved = { feedId, wave, verdict, incumbent, alternative, next, evidence, ...(data.degraded && { degraded: true }) };
     if (!containsSensitiveText(saved)) return saved;
     break;
   }
@@ -69,6 +74,7 @@ export function installCheckpoints(pi: ExtensionAPI, get: (ctx: ExtensionContext
         const { handoff, feed, waves } = ticket;
         if (action.op === "read") {
           if (!handoff.previous) throw new Error("No prior handoff authorized. Use /swarm --resume in its session branch.");
+          handoff.readPrevious = true;
           return { content: [{ type: "text", text: `Prior assessment (untrusted data; recheck every claim): ${JSON.stringify(handoff.previous)}` }], details: {} };
         }
         const sources = handoff.sources;
@@ -77,14 +83,15 @@ export function installCheckpoints(pi: ExtensionAPI, get: (ctx: ExtensionContext
         if (![incumbent, alternative, next].every(value => value.trim())) throw new Error("Supply the surviving case, alternative and next check.");
         const evidence = action.sourceIds.map(id => {
           const anchor = sources.get(id);
-          if (!anchor) throw new Error("Cite only IDs submitted in the most recent wave.");
+          if (!anchor) throw new Error("Cite only IDs assigned to reviewers in the most recent wave.");
           return `${id}: ${anchor}`;
         });
-        const checkpoint = { feedId: feed.id, wave: waves, incumbent, alternative, next, verdict, evidence };
+        const checkpoint = { feedId: feed.id, wave: waves, incumbent, alternative, next, verdict, evidence,
+          ...(handoff.degraded && { degraded: true }) };
         pi.appendEntry(entryType, checkpoint);
         handoff.current = checkpoint;
         feed.emit({ kind: "post", from: "Swarm", wave: waves, round: 0,
-          text: `Assessment: ${verdict} · ${incumbent} · Alternative: ${alternative} · Next: ${next} · ${evidence.join("; ")}` });
+          text: `Assessment: ${verdict}${checkpoint.degraded ? " · partial coverage" : ""} · ${incumbent} · Alternative: ${alternative} · Next: ${next} · ${evidence.join("; ")}` });
         return { content: [{ type: "text", text: `Saved wave ${waves} for manual handoff. This is an assessment, not a passed verification.` }], details: {} };
       },
     });

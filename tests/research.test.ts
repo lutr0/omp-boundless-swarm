@@ -68,10 +68,13 @@ test("follow-ups use a new challenge and new evidence without resending earlier 
   expect(JSON.parse(prepared.plan.members[0].packet!)).toEqual({ scope: "public", challenge, sources: [s1] });
   expect(JSON.parse(prepared.plan.members[1].packet!)).toEqual({ scope: "public", challenge, sources: [s2] });
   expect(prepared.plan.members[1].researchRole).toMatch(/adversarially test/i);
+  expect(prepared.anchors).toEqual(new Map([["S1", s1.anchor], ["S2", s2.anchor]]));
   expect(prepared.references).toBe(`S1: ${s1.anchor}\nS2: ${s2.anchor}`);
 
   const repeated = challenge.toUpperCase().replaceAll(" ", "   ").replace("?", "!");
   expect(() => investigation.prepare(pair(["S1"], ["S3"]), wave([s3], { challenge: repeated }))).toThrow(/decision-changing/i);
+  const latest = investigation.prepare(pair(["S2"], ["S3"]), wave([s1, s3], { challenge: "Is the sample independent?" }));
+  expect([...latest.anchors.keys()]).toEqual(["S2", "S3"]);
 });
 
 test("scope changes start blind and do not carry forward another scope's sources", () => {

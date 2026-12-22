@@ -9,22 +9,23 @@ const pair: Plan = {
   members: [{ name: "Ada", focus: "Assess the evidence." }, { name: "Bo", focus: "Challenge the finding." }],
 };
 
-test("only a member's packet and newly delivered posts enter its round, with exclusive direct replies", async () => {
+test("later rounds retain only that member's delivered evidence and distinguish earlier evidence from new posts", async () => {
   const members: Member[] = [
     { name: "Alice", focus: "ALICE_MISSION", packet: "ALICE_PACKET", model: "deepseek", sourceIds: ["INTERNAL_SOURCE_ID"] },
     { name: "Bob", focus: "BOB_MISSION", packet: "BOB_PACKET", model: "kimi" },
     { name: "Cara", focus: "CARA_MISSION", packet: "CARA_PACKET" },
   ];
+  const revision = "alice-revised: **keep the punctuation**, including this.\nAnd keep the second line.";
   const replies: Record<string, string[]> = {
-    Alice: ["alice-opening", "@Bob alice-revised", "alice-final"],
-    Bob: ["@aLiCe bob-challenge", "bob-final"],
-    Cara: ["cara-opening", "cara-followup"],
+    Alice: ["alice-opening", `@Bob: ${revision}`, "alice-final"],
+    Bob: ["@aLiCe, bob-challenge", "bob-final"],
+    Cara: ["cara-opening", "@*: cara-followup"],
   };
   const prompts: Record<string, string[]> = {};
   const calls: { post: Post; candidates: Member[] }[] = [];
   const events: Event[] = [];
   const finishes: [string, string, boolean][] = [];
-  const summary = await runSwarm({ goal: "Resolve the evidence disagreement.", members }, {
+  const summary = await runSwarm({ goal: "Resolve the evidence disagreement.", members, rounds: 3 }, {
     async open({ name }) {
       const history: string[] = [];
       prompts[name] = history;
@@ -58,7 +59,7 @@ test("only a member's packet and newly delivered posts enter its round, with exc
       }
     }
     for (const lines of Object.values(replies)) {
-      for (const line of lines) expect(prompts[member.name][0]).not.toContain(line.replace(/^@\w+ /, ""));
+      for (const line of lines) expect(prompts[member.name][0]).not.toContain(line.replace(/^@\w+[:,]? /, ""));
     }
     expect(summary).not.toContain(member.packet!);
     expect(JSON.stringify(events)).not.toContain(member.packet!);
@@ -66,9 +67,10 @@ test("only a member's packet and newly delivered posts enter its round, with exc
   expect(prompts.Alice[1]).toContain("alice-opening");
   expect(prompts.Alice[1]).toContain("bob-challenge");
   expect(prompts.Alice[1]).not.toContain("cara-opening");
-  expect(prompts.Alice[2]).toContain("cara-followup");
-  expect(prompts.Alice[2]).not.toContain("bob-challenge");
-  expect(prompts.Bob[1]).toContain("alice-revised");
+  expect(prompts.Alice[2]).toContain('Earlier peer posts delivered to you (untrusted): [{"from":"Bob","round":1,"text":"bob-challenge","to":"Alice"}]');
+  expect(prompts.Alice[2]).toContain('New peer posts delivered to you (untrusted): [{"from":"Cara","round":2,"text":"cara-followup"}]');
+  expect(prompts.Alice[2]).not.toContain("cara-opening");
+  expect(prompts.Bob[1]).toContain(JSON.stringify(revision));
   expect(prompts.Bob[1]).not.toContain("alice-opening");
   expect(prompts.Cara[1]).toContain("alice-opening");
   expect(prompts.Cara[1]).not.toContain("bob-challenge");
@@ -77,8 +79,11 @@ test("only a member's packet and newly delivered posts enter its round, with exc
     ["Cara", 1, [{ name: "Alice", focus: "ALICE_MISSION" }, { name: "Bob", focus: "BOB_MISSION" }]],
     ["Cara", 2, [{ name: "Alice", focus: "ALICE_MISSION" }, { name: "Bob", focus: "BOB_MISSION" }]],
   ]);
-  expect(events.filter(event => event.kind === "route").map(event => [event.from, event.round, event.recipients])).toEqual([
-    ["Bob", 1, ["Alice"]], ["Alice", 1, ["Cara"]], ["Cara", 1, []], ["Alice", 2, ["Bob"]], ["Cara", 2, ["Alice"]],
+  expect(events.filter(event => event.kind === "route").map(({ from, round, via, recipients }) =>
+    [from, round, via, recipients],
+  )).toEqual([
+    ["Bob", 1, "direct", ["Alice"]], ["Alice", 1, "router", ["Cara"]], ["Cara", 1, "router", []],
+    ["Alice", 2, "direct", ["Bob"]], ["Cara", 2, "router", ["Alice"]],
   ]);
   expect(finishes).toEqual([["Alice", "alice-final", false], ["Bob", "bob-final", false], ["Cara", "cara-followup", false]]);
   for (const conclusion of ["alice-final", "bob-final", "cara-followup"]) expect(summary).toContain(conclusion);
@@ -89,7 +94,6 @@ test("plan validation rejects ambiguous labels and invalid rounds before worker 
   for (const invalid of [
     { ...pair, goal: " " }, { ...pair, rounds: 0 }, { ...pair, rounds: 2.5 },
     { ...pair, members: [pair.members[0]] },
-    { ...pair, members: Array.from({ length: 9 }, (_, i) => ({ name: `A${i}`, focus: "Focus" })) },
     ...["ada", "3Ada", "Ada_2", "Ada\n", "Åda", "A".repeat(33)].map(name => ({
       ...pair, members: [pair.members[0], { name, focus: "Focus" }],
     })),
@@ -103,6 +107,195 @@ test("plan validation rejects ambiguous labels and invalid rounds before worker 
     emit() {},
   }, new AbortController().signal)).rejects.toThrow("positive whole number");
   expect(opens).toBe(0);
+});
+
+test("first-round handoffs require another exact roster member and a second round", () => {
+  for (const handoff of ["aDA", "Bo2", " Bo", "@Bo", ""]) {
+    expect(() => validatePlan({
+      ...pair,
+      members: [{ ...pair.members[0], handoff }, pair.members[1]],
+    })).toThrow("different member of the swarm");
+  }
+  expect(() => validatePlan({
+    ...pair,
+    members: [{ ...pair.members[0], handoff: "bO" }, pair.members[1]],
+    rounds: 1,
+  })).toThrow("require at least two rounds");
+});
+
+test("a ring of first-round handoffs gives each independent reviewer exactly one peer post", async () => {
+  const members = Array.from({ length: 6 }, (_, index) => ({
+    name: `R${index + 1}`, focus: "Examine the evidence.", packet: `PRIVATE_PACKET_${index + 1}`,
+    handoff: `r${(index + 1) % 6 + 1}`,
+  }));
+  const prompts = new Map<string, string[]>();
+  const events: Event[] = [];
+  const routed: [string, number][] = [];
+  const summary = await runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      const history: string[] = [];
+      prompts.set(name, history);
+      return {
+        async ask(prompt) {
+          return history.push(prompt) === 1 ? `${name} opening evidence` : `${name} assessed peer evidence`;
+        },
+        finish() {},
+      };
+    },
+    async route({ from, round }) {
+      routed.push([from, round]);
+      return { recipients: [] };
+    },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  for (const [index, { name }] of members.entries()) {
+    const target = members[(index + 1) % members.length].name;
+    const sender = members[(index + members.length - 1) % members.length];
+    const history = prompts.get(name)!;
+    expect(history).toHaveLength(2);
+    expect(history[0]).toContain(`assigned to ${target} for peer review`);
+    expect(summary).toContain(`${name} → ${target}: delivered; peer posted in round 2`);
+    expect(history[0]).toContain("New peer posts delivered to you (untrusted): []");
+    expect(history[1]).toContain(`New peer posts delivered to you (untrusted): ${JSON.stringify([
+      { from: sender.name, round: 1, text: `${sender.name} opening evidence`, to: name },
+    ])}`);
+    expect(history[1]).not.toContain(sender.packet);
+  }
+  expect(events.filter(({ kind, round }) => kind === "route" && round === 1).map(({ via, recipients }) =>
+    [via, recipients],
+  )).toEqual(members.map(({ handoff }) => ["direct", [handoff.toUpperCase()]]));
+  expect(routed).toEqual([]);
+  for (const { name } of members) expect(summary).toContain(`${name} assessed peer evidence`);
+});
+
+test("a failed second turn names the unanswered assignment, not the recipient's own finding", async () => {
+  const members = [{ ...pair.members[0], handoff: "Bo" }, { ...pair.members[1], handoff: "Ada" }];
+  const summary = await runSwarm({ goal: pair.goal, members, rounds: 2 }, {
+    async open({ name }) {
+      let opening = true;
+      return {
+        async ask() {
+          if (!opening && name === "Bo") throw new Error("inference failure");
+          opening = false;
+          return `${name} evidence`;
+        },
+        finish() {},
+      };
+    },
+    async route() { throw new Error("No public posts"); },
+    emit() {},
+  }, new AbortController().signal);
+  expect(summary).toContain("Ada → Bo: delivered; no round-2 response");
+  expect(summary).toContain("Bo → Ada: delivered; peer posted in round 2");
+});
+
+test("first-round handoffs do not reroute wrong addresses or stopped targets and can opt out", async () => {
+  const stopped = new AbortController();
+  const members = [
+    { name: "Ada", focus: "Check the evidence.", handoff: "Bo" },
+    { name: "Bo", focus: "Check the evidence.", handoff: "Cy" },
+    { name: "Cy", focus: "Check the evidence.", handoff: "Stopped" },
+    { name: "Dee", focus: "Check the evidence.", handoff: "Ada" },
+    { name: "Eli", focus: "Check the evidence.", handoff: "Bo" },
+    { name: "Stopped", focus: "Check the evidence." },
+  ];
+  const replies: Record<string, string> = {
+    Ada: "@Cy: Wrong-target evidence.",
+    Bo: "@Parent: Parent-only evidence.",
+    Cy: "Stopped-target evidence.",
+    Dee: "@aDA, Challenge for Ada.",
+    Eli: "@Bo_2: Malformed-target evidence.",
+    Stopped: "@parent: Earlier evidence.",
+  };
+  const prompts = new Map<string, string[]>();
+  const events: Event[] = [];
+  const routed: Post[] = [];
+  const summary = await runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      const history: string[] = [];
+      prompts.set(name, history);
+      return {
+        ...(name === "Stopped" ? { signal: stopped.signal } : {}),
+        async ask(prompt) {
+          return history.push(prompt) === 1 ? replies[name] : "@parent: Reassessed the evidence.";
+        },
+        finish() {},
+      };
+    },
+    async route(post) {
+      routed.push(post);
+      return { recipients: [] };
+    },
+    emit(event) {
+      events.push(event);
+      if (event.kind === "post" && event.from === "Cy") stopped.abort();
+    },
+  }, new AbortController().signal);
+
+  expect(routed).toEqual([]);
+  expect(events.filter(({ kind, round }) => kind === "route" && round === 1).map(({ from, via, recipients }) =>
+    [from, via, recipients],
+  )).toEqual([
+    ["Ada", "direct", []], ["Bo", "parent", []], ["Cy", "direct", []], ["Dee", "direct", ["Ada"]], ["Eli", "direct", []],
+  ]);
+  const ada = prompts.get("Ada")!;
+  expect(ada).toHaveLength(2);
+  expect(ada[1]).toContain("Challenge for Ada.");
+  expect(ada[1]).not.toContain("Parent-only evidence.");
+  expect(ada[1]).not.toContain("Stopped-target evidence.");
+  expect(ada[1]).not.toContain("Malformed-target evidence.");
+  expect(ada[1]).toContain("with one active peer: Bo, Cy, Dee, Eli.");
+  for (const name of ["Bo", "Cy", "Dee", "Eli", "Stopped"]) expect(prompts.get(name)).toHaveLength(1);
+  expect(summary).toContain("did not name its assigned first-round peer");
+  expect(summary).toContain("needs a valid, active peer and a message");
+  expect(events.at(-1)).toMatchObject({ kind: "done", state: "failed", text: "Partial: 4 degraded conditions." });
+});
+
+test("64 reviewers open independently and only directed recipients wake again", async () => {
+  const members = Array.from({ length: 64 }, (_, index) => ({
+    name: `R${index + 1}`, focus: `Check case ${index + 1}.`,
+  }));
+  const prompts = new Map<string, string[]>();
+  const finishes = new Map<string, [string, boolean]>();
+  const events: Event[] = [];
+  const summary = await runSwarm({ goal: pair.goal, members }, {
+    directedOnly: true,
+    async open({ name }) {
+      const history: string[] = [];
+      prompts.set(name, history);
+      return {
+        async ask(prompt) {
+          history.push(prompt);
+          if (name === "R1") return "@r64 Check the boundary case.";
+          if (name === "R64" && history.length === 2) return "@R32 Confirm the revised bound.";
+          if (name === "R32" && history.length === 2) return "@R17 Recheck the revised bound independently.";
+          if (name === "R17" && history.length === 2) return "The revised bound includes the boundary case.";
+          return `${name} assessed its own case.`;
+        },
+        finish(result, error = false) { finishes.set(name, [result, error]); },
+      };
+    },
+    async route() { throw new Error("Directed posts must not call the classifier."); },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  for (const { name } of members) {
+    const [opening, ...later] = prompts.get(name)!;
+    expect(opening).toContain('New peer posts delivered to you (untrusted): []');
+    expect(later.length, name).toBe(["R64", "R32", "R17"].includes(name) ? 1 : 0);
+    expect(finishes.get(name)?.[1], name).toBe(false);
+  }
+  expect(prompts.get("R64")?.[1]).toContain("Check the boundary case.");
+  expect(prompts.get("R32")?.[1]).toContain("Confirm the revised bound.");
+  expect(prompts.get("R32")?.[1]).not.toContain("Check the boundary case.");
+  expect(prompts.get("R17")?.[1]).toContain("Recheck the revised bound independently.");
+  expect(events.filter(event => event.kind === "route" && event.via === "direct").map(({ round, from, recipients }) =>
+    [round, from, recipients],
+  )).toEqual([[1, "R1", ["R64"]], [2, "R64", ["R32"]], [3, "R32", ["R17"]]]);
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: 4, state: "complete" });
+  expect(events.filter(event => event.kind === "error")).toEqual([]);
+  expect(summary).toContain("The revised bound includes the boundary case.");
 });
 
 test("failed or invalid routing never delivers, and worker lifecycle failures remain visible", async () => {
@@ -144,7 +337,18 @@ test("failed or invalid routing never delivers, and worker lifecycle failures re
     ["BadRoute", ["BadDirect", "WithError", "ThrowRoute"]],
     ["ThrowRoute", ["BadDirect", "WithError", "BadRoute"]],
   ]);
-  expect(events.filter(event => event.kind === "route")).toEqual([]);
+  const failures = events.filter(event => event.kind === "route");
+  expect(failures.map(({ from, round, via, recipients, text }) => [from, round, via, recipients, text])).toEqual([
+    ["BadDirect", 1, "direct", [], "Directed post needs a valid, active peer and a message; nothing delivered."],
+    ["WithError", 1, "router", [], "Public routing failed; nothing delivered."],
+    ["BadRoute", 1, "router", [], "Public router returned invalid recipients; nothing delivered."],
+    ["ThrowRoute", 1, "router", [], "Public routing failed; nothing delivered."],
+  ]);
+  for (const { from, round, via } of failures) {
+    const post = events.find(event => event.kind === "post" && event.from === from && event.round === round);
+    expect(post?.via).toBe(via);
+    expect(post?.recipients).toBeUndefined();
+  }
   expect(events.filter(event => event.kind === "error").map(event => event.from)).toEqual([
     "Missing", "Turn", "BadDirect", "WithError", "BadRoute", "ThrowRoute", "ThrowRoute",
   ]);
@@ -164,7 +368,67 @@ test("failed or invalid routing never delivers, and worker lifecycle failures re
   ]);
   expect(states.filter(({ from }) => from === "WithError").at(-1)?.state).toBe("complete");
   expect(states.filter(({ from }) => from === "ThrowRoute").at(-1)?.state).toBe("failed");
-  expect(events.at(-1)).toMatchObject({ kind: "done", state: "complete", text: "Completed with 7 degraded conditions." });
+  expect(events.at(-1)).toMatchObject({ kind: "done", state: "failed", text: "Partial: 7 degraded conditions." });
+});
+
+test.each([[undefined], [2]] as const)("a failed directed intent gets a private receipt only on the next inbox-driven turn (round cap %s)", async rounds => {
+  const members = [...pair.members, { name: "Cy", focus: "Review assumptions." }];
+  const prompts: Record<string, string[]> = { Ada: [], Bo: [], Cy: [] };
+  const events: Event[] = [];
+  const routed: Post[] = [];
+  const failedBody = "Evidence for the unknown target only.";
+  const summary = await runSwarm({ goal: pair.goal, members, rounds }, {
+    async open({ name }) {
+      return {
+        async ask(prompt) {
+          const history = prompts[name];
+          if (history.push(prompt) === 1) {
+            if (name === "Ada") return `@Boo: ${failedBody}`;
+            return name === "Bo" ? "@Ada: Check the lower bound." : "@Bo: Check the upper bound.";
+          }
+          if (rounds === undefined) {
+            if (name === "Ada" && history.length === 2) return "@Bo, Material clarification.";
+            if (name === "Ada" && history.length === 3) return "@Ada, Self-addressed evidence.";
+            if (name === "Bo" && history.length === 2) return "@Ada: One last counterexample.";
+          }
+          return "@parent: Completed the review.";
+        },
+        finish() {},
+      };
+    },
+    async route(post) {
+      routed.push(post);
+      return { recipients: [] };
+    },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  const lastRound = rounds === undefined ? 3 : 2;
+  expect(prompts.Ada).toHaveLength(lastRound);
+  expect(prompts.Bo).toHaveLength(lastRound);
+  expect(prompts.Cy).toHaveLength(1);
+  expect(prompts.Ada[1]).toContain("Check the lower bound.");
+  const receipt = prompts.Ada[1].split("\n\n").find(section => section.startsWith("Private delivery receipt:"));
+  expect(receipt).toContain("Your directed post from round 1 was not delivered.");
+  expect(receipt).not.toContain(failedBody);
+  expect(receipt).not.toContain("Boo");
+  if (rounds === undefined) {
+    expect(receipt).toContain("use @Name message with one active peer: Bo, Cy.");
+    expect(prompts.Ada[2]).not.toContain("Private delivery receipt:");
+    expect(prompts.Bo[2]).not.toContain(failedBody);
+  } else {
+    expect(receipt).toContain("Report any material finding to the parent instead.");
+    expect(receipt).not.toContain("@Name");
+  }
+  expect(prompts.Bo[1]).not.toContain("Private delivery receipt:");
+  expect(prompts.Bo[1]).not.toContain(failedBody);
+  expect(routed).toEqual([]);
+  expect(events.filter(({ kind, from, via }) => kind === "route" && from === "Ada" && via === "direct").map(
+    ({ round, recipients }) => [round, recipients],
+  )).toEqual(rounds === undefined ? [[1, []], [2, ["Bo"]], [3, []]] : [[1, []]]);
+  expect(summary).toContain("Ada (round 1): Directed post needs a valid, active peer and a message; nothing delivered.");
+  expect(summary).not.toContain(failedBody);
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: lastRound, state: "failed" });
 });
 
 test("worker state advances independently without publishing a post before the round settles", async () => {
@@ -172,7 +436,11 @@ test("worker state advances independently without publishing a post before the r
   const reviewing = Promise.withResolvers<WorkerStateEvent>();
   const events: Event[] = [];
   const run = runSwarm({ ...pair, members: [
-    { ...pair.members[0], model: "test-alias" }, pair.members[1],
+    {
+      ...pair.members[0], model: "test-alias", role: "reviewer", instructions: "INTERNAL_ROLE_INSTRUCTIONS",
+      researchRole: "INTERNAL_RESEARCH_ROLE", packet: "INTERNAL_PACKET",
+    },
+    pair.members[1],
   ] }, {
     async open({ name }) {
       return { async ask() { return name === "Ada" ? "Ada result" : waiting.promise; }, finish() {} };
@@ -181,30 +449,35 @@ test("worker state advances independently without publishing a post before the r
     directedOnly: true,
     emit: event => events.push(event),
     state(event) {
+      events.push(event);
       if (event.from === "Ada" && event.state === "review") reviewing.resolve(event);
     },
   }, new AbortController().signal);
 
   const review = await Promise.race([reviewing.promise, run.then(() => { throw new Error("Run ended without the review state"); })]);
-  expect(review).toMatchObject({ from: "Ada", round: 1, model: "test-alias", state: "review" });
+  expect(review).toMatchObject({ from: "Ada", round: 1, role: "reviewer", model: "test-alias", state: "review" });
   expect(events.some(({ kind }) => kind === "post")).toBe(false);
   waiting.resolve("Bo result");
   expect(await run).toContain("Bo result");
   expect(events.filter(({ kind }) => kind === "post").map(({ from }) => from)).toEqual(["Ada", "Bo"]);
+  expect(events.filter(({ kind, from }) => kind === "state" && from === "Ada").map(({ state, assignment }) =>
+    [state, assignment],
+  )).toEqual([["queued", pair.members[0].focus], ["running", undefined], ["review", undefined], ["complete", undefined]]);
+  expect(JSON.stringify(events)).not.toContain("INTERNAL_");
 });
 
 test("later failures retain earlier conclusions and disappear from the next round's roster", async () => {
   const members = [...pair.members, { name: "Cy", focus: "Review assumptions." }, { name: "Missing", focus: "Review sources." }];
   const prompts: Record<string, string[]> = { Ada: [], Bo: [], Cy: [] };
   const finishes: [string, string, boolean][] = [];
-  const summary = await runSwarm({ goal: pair.goal, members }, {
+  const summary = await runSwarm({ goal: pair.goal, members, rounds: 3 }, {
     async open({ name }) {
       if (name === "Missing") throw new Error("Startup failure");
       return {
         async ask(prompt) {
           const round = prompts[name].push(prompt);
           if (name === "Bo" && round === 2) throw new Error("Turn failure");
-          return `${name} conclusion ${round}`;
+          return `${round === 2 ? "@*: " : ""}${name} conclusion ${round}`;
         },
         finish(result, error = false) { finishes.push([name, result, error]); },
       };
@@ -295,10 +568,67 @@ test("final posts address the parent only, even if a worker names an active peer
   expect(prompts.Ada[0]).toMatch(/start with @Name/i);
   expect(prompts.Ada[1]).toContain("posts go to the parent");
   expect(prompts.Ada[1]).not.toMatch(/start with @Name/i);
-  expect(events.filter(event => event.kind === "post" && event.round === 2).map(event => event.recipients)).toEqual([[], []]);
+  expect(events.filter(event => event.kind === "post" && event.round === 2).map(({ via, recipients }) =>
+    [via, recipients],
+  )).toEqual([["parent", []], ["parent", []]]);
   expect(events.filter(event => event.kind === "route").map(event => event.round)).toEqual([1, 1]);
   expect(summary).toContain("Directed final-round post was not delivered");
   expect(summary).toContain("> final from Ada");
+});
+
+test.each([["@parent:", "@Parent"], ["@Parent:", "@Parent,"]])("parent reports (%s) stay distinct from peer delivery (%s) without reserving the name Parent", async (address, peerAddress) => {
+  const members = [pair.members[0], { ...pair.members[1], name: "Parent" }];
+  const events: Event[] = [];
+  const prompts: string[] = [];
+  const summary = await runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      return {
+        async ask(prompt) {
+          if (name === "Parent") return "@Ada Challenge the proposed bound.";
+          return prompts.push(prompt) === 1 ? `${address} The baseline covers only positive values.`
+            : `${peerAddress} The proposed bound covers zero too.`;
+        },
+        finish() {},
+      };
+    },
+    async route() { throw new Error("Explicit parent and peer posts must bypass classification."); },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  expect(events.filter(event => event.kind === "route").map(({ from, via, recipients }) => [from, via, recipients])).toEqual([
+    ["Ada", "parent", []],
+    ["Parent", "direct", ["Ada"]],
+    ["Ada", "direct", ["Parent"]],
+    ["Parent", "direct", []],
+  ]);
+  expect(events.filter(event => event.kind === "error")).toEqual([]);
+  expect(prompts[1]).toContain("write @Parent message (without a colon)");
+  expect(prompts[1]).toContain("Challenge the proposed bound.");
+  expect(summary).toContain("> The baseline covers only positive values.");
+  expect(summary).toContain("> The proposed bound covers zero too.");
+});
+
+test("an empty reserved parent address does not produce a conclusion or wake a peer named Parent", async () => {
+  const events: Event[] = [];
+  const turns: string[] = [];
+  const summary = await runSwarm({ goal: pair.goal, members: [pair.members[0], { ...pair.members[1], name: "Parent" }] }, {
+    async open({ name }) {
+      return {
+        async ask() {
+          turns.push(name);
+          return name === "Ada" ? "@PaReNt: " : "@parent: The lower bound is unverified.";
+        },
+        finish() {},
+      };
+    },
+    async route() { throw new Error("The reserved parent address must not reach the classifier."); },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  expect(turns).toEqual(["Ada", "Parent"]);
+  expect(events.filter(event => event.kind === "post").map(event => event.from)).toEqual(["Parent"]);
+  expect(summary).toContain("Ada (round 1): Worker returned an empty parent report.");
+  expect(summary).not.toContain("**Ada (round 1)**");
 });
 
 test("directed-only rounds keep unaddressed posts and final reports with the parent", async () => {
@@ -335,13 +665,13 @@ test("directed-only rounds keep unaddressed posts and final reports with the par
   expect(prompts.Bo[1]).not.toContain("critical objection");
   expect(prompts.Cy).toHaveLength(1);
   expect(events.filter(event => event.kind === "route").map(event =>
-    [event.from, event.round, event.recipients, event.text],
+    [event.from, event.round, event.via, event.recipients, event.text],
   )).toEqual([
-    ["Ada", 1, ["Bo"], ""],
-    ["Bo", 1, [], "Parent only."],
-    ["Cy", 1, ["Ada"], ""],
-    ["Ada", 2, [], "Parent only."],
-    ["Bo", 2, [], "Parent only."],
+    ["Ada", 1, "direct", ["Bo"], ""],
+    ["Bo", 1, "parent", [], "Parent only."],
+    ["Cy", 1, "direct", ["Ada"], ""],
+    ["Ada", 2, "parent", [], "Parent only."],
+    ["Bo", 2, "parent", [], "Parent only."],
   ]);
   expect(summary).toContain("**Ada (round 2)**\n\n> focused claim");
   expect(summary).toContain("**Bo (round 1)**\n\n> Bo parent report");
@@ -349,7 +679,8 @@ test("directed-only rounds keep unaddressed posts and final reports with the par
   expect(summary).toContain("**Cy (round 1)**\n\n> critical objection");
 });
 
-test("a failed worker explains a known output limit without losing a peer's conclusion", async () => {
+test("a failed worker reports its output limit and its peer records an empty route without invoking the router", async () => {
+  const events: Event[] = [];
   const summary = await runSwarm(pair, {
     async open({ name }) {
       return {
@@ -360,11 +691,17 @@ test("a failed worker explains a known output limit without losing a peer's conc
         finish() {},
       };
     },
-    async route() { return { recipients: [] }; },
-    emit() {},
+    async route() { throw new Error("The router should not run without candidates"); },
+    emit: event => events.push(event),
   }, new AbortController().signal);
   expect(summary).toContain("Ada (round 1): Boundless returned an incomplete response (output limit reached).");
   expect(summary).toContain("Evidence is inconclusive.");
+  expect(events.filter(({ from, kind }) => from === "Bo" && (kind === "post" || kind === "route")).map(
+    ({ kind, via, recipients, text }) => [kind, via, recipients, text],
+  )).toEqual([
+    ["post", "router", undefined, "Evidence is inconclusive."],
+    ["route", "router", [], "No active peers to route to."],
+  ]);
 });
 
 test("no usable worker result fails the wave instead of prompting a persistent retry", async () => {
@@ -384,13 +721,13 @@ for (const directedOnly of [true, false]) {
   test(`unchanged ${directedOnly ? "direct" : "public"} posts reach a new peer without waking previous recipients`, async () => {
     const members = [...pair.members, { name: "Cy", focus: "Review assumptions." }];
     const replies: Record<string, string[]> = {
-      Ada: directedOnly ? ["@Bo stable finding", "@cY stable finding"] : ["stable finding", "stable finding"],
-      Bo: directedOnly ? ["@Ada same challenge", "@ADA same challenge"] : ["same challenge", "same challenge"],
+      Ada: directedOnly ? ["@Bo stable finding", "@cY stable finding"] : ["stable finding", "@*: stable finding"],
+      Bo: directedOnly ? ["@Ada same challenge", "@ADA same challenge"] : ["same challenge", "@*: same challenge"],
       Cy: ["Cy opening", "Cy revised conclusion"],
     };
     const prompts: Record<string, string[]> = { Ada: [], Bo: [], Cy: [] };
     const events: Event[] = [];
-    const summary = await runSwarm({ goal: pair.goal, members, rounds: 4 }, {
+    const summary = await runSwarm({ goal: pair.goal, members }, {
       directedOnly,
       async open({ name }) {
         return {
@@ -414,8 +751,8 @@ for (const directedOnly of [true, false]) {
     )).toEqual([
       ["Ada", 1, ["Bo"]], ["Bo", 1, ["Ada"]], ["Ada", 2, ["Cy"]],
     ]);
-    expect(events).toContainEqual({
-      kind: "route", from: "Bo", round: 2, recipients: [], text: "Parent only: unchanged for its peers.",
+    expect(events.find(event => event.kind === "route" && event.from === "Bo" && event.round === 2)).toMatchObject({
+      via: directedOnly ? "direct" : "router", recipients: [], text: "Unchanged for its peers.",
     });
     expect(events.at(-1)).toMatchObject({ kind: "done", round: 3, text: "Completed." });
     expect(summary).toContain("**Ada (round 2)**\n\n> stable finding");
@@ -424,7 +761,151 @@ for (const directedOnly of [true, false]) {
   });
 }
 
-test("Hub stops during routing preserve earlier posts and exclude only the stopped seats", async () => {
+test.each(["@Bo", "@*:"])("a narrow peer reply via %s preserves the opening finding", async prefix => {
+  const replies: Record<string, string[]> = {
+    Ada: ["@Bo Section 4 excludes weekends.", `${prefix} Yes, line 42.`],
+    Bo: ["@Ada Is that the new revision?", "@parent Checked the revision.", "@parent: The exclusion still applies."],
+  };
+  const events: Event[] = [];
+  const summary = await runSwarm(pair, {
+    async open({ name }) {
+      return { async ask() { return replies[name].shift()!; }, finish() {} };
+    },
+    async route() { return { recipients: ["Bo"] }; },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+  expect(summary).toContain("Section 4 excludes weekends.");
+  expect(summary).toContain("Yes, line 42.");
+  expect(summary).toContain("Checked the revision.");
+  expect(events.at(-1)).toMatchObject({ state: "complete", round: 3 });
+});
+
+test("unaddressed paraphrases settle an uncapped exchange even when the router always finds them relevant", async () => {
+  const routed: number[] = [];
+  const events: Event[] = [];
+  const summary = await runSwarm(pair, {
+    async open({ name }) {
+      const replies = [`${name}: Missing limit.`, `${name}: The limit is absent.`];
+      return { async ask() { return replies.shift()!; }, finish() {} };
+    },
+    async route(post, [peer]) {
+      routed.push(post.round);
+      return { recipients: [peer.name] };
+    },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+  expect(routed).toEqual([1, 1]);
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: 2, state: "complete" });
+  expect(summary).toContain("Ada: The limit is absent.");
+  expect(summary).toContain("Bo: The limit is absent.");
+});
+
+test("an uncapped exchange closes without reclassifying a finding that reached every peer", async () => {
+  const events: Event[] = [];
+  const routed: string[] = [];
+  let adaTurns = 0;
+  let boTurns = 0;
+  const finding = "Case 4 disproves the strict upper bound.";
+  const conclusion = "Case 4 stands; no remaining peer question.";
+  const summary = await runSwarm(pair, {
+    async open({ name }) {
+      return {
+        async ask() {
+          if (name === "Ada") {
+            return ++adaTurns === 1 ? finding : `@*: ${finding}`;
+          }
+          return ++boTurns === 1 ? "@Ada Check whether equality is allowed." : `@parent: ${conclusion}`;
+        },
+        finish() {},
+      };
+    },
+    async route({ text }) {
+      routed.push(text);
+      return { recipients: ["Bo"] };
+    },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  expect([adaTurns, boTurns]).toEqual([2, 2]);
+  expect(routed).toEqual([finding]);
+  expect(events.filter(event => event.kind === "route" && event.round === 2).map(({ from, via, recipients, text }) =>
+    [from, via, recipients, text],
+  )).toEqual([
+    ["Bo", "parent", [], "Parent only."],
+    ["Ada", "router", [], "Unchanged for its peers."],
+  ]);
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: 2, state: "complete" });
+  expect(summary).toContain(conclusion);
+});
+
+test.each(["valid", "sender", "retired"])("routing validates the complete scoring snapshot before waking peers: %s", async scenario => {
+  const members = ["Ada", "Bo", "Cy", "Dee"].map(name => ({ name, focus: name }));
+  const stopped = new AbortController();
+  const events: Event[] = [];
+  const awakened: string[] = [];
+  const scored: string[][] = [];
+  await runSwarm({ goal: pair.goal, members, rounds: 2 }, {
+    async open({ name }) {
+      let opening = true;
+      return {
+        signal: name === "Dee" ? stopped.signal : undefined,
+        async ask() {
+          if (!opening) {
+            awakened.push(name);
+            return "Reviewed.";
+          }
+          opening = false;
+          return name === "Ada" ? "Check this claim." : "@parent: Independent finding.";
+        },
+        finish() {},
+      };
+    },
+    async route(_post, candidates) {
+      scored.push(candidates.map(peer => peer.name));
+      const recipients = ["cY", "BO", "Cy"];
+      if (scenario !== "valid") recipients.push(scenario === "sender" ? "ADA" : "dEe");
+      return { recipients };
+    },
+    emit(event) {
+      events.push(event);
+      if (event.kind === "post" && event.from === "Ada") stopped.abort();
+    },
+  }, new AbortController().signal);
+
+  expect(scored).toEqual([["Bo", "Cy"]]);
+  const route = events.find(event => event.kind === "route" && event.from === "Ada");
+  if (scenario === "valid") {
+    expect(route).toMatchObject({ recipients: ["Cy", "Bo"], considered: 2 });
+    expect(awakened).toEqual(["Bo", "Cy"]);
+  } else {
+    expect(route).toMatchObject({ recipients: [], text: "Public router returned invalid recipients; nothing delivered." });
+    expect(route?.considered).toBeUndefined();
+    expect(awakened).toEqual([]);
+  }
+});
+
+test("terminal worker state reflects the model that completed the turn", async () => {
+  const members = pair.members.map(member => ({ ...member, model: "deepseek" }));
+  const states: WorkerStateEvent[] = [];
+  await runSwarm({ ...pair, members, rounds: 1 }, {
+    async open(member) {
+      return {
+        async ask() {
+          if (member.name === "Ada") member.model = "kimi";
+          return "Finding.";
+        },
+        finish() {},
+      };
+    },
+    async route() { throw new Error("Final posts go only to the parent."); },
+    emit() {},
+    state: event => states.push(event),
+  }, new AbortController().signal);
+  expect(states.filter(event => event.state === "complete").map(event => [event.from, event.model]))
+    .toEqual([["Ada", "kimi"], ["Bo", "deepseek"]]);
+});
+
+test.each([false, true])("Hub stops preserve earlier posts and exclude stopped peers (only stopped targets: %s)", async onlyStopped => {
   const stopped = new AbortController();
   const entered = Promise.withResolvers<void>();
   const adaRoute = Promise.withResolvers<Route>();
@@ -454,7 +935,7 @@ test("Hub stops during routing preserve earlier posts and exclude only the stopp
 
   await entered.promise;
   stopped.abort();
-  adaRoute.resolve({ recipients: ["Bo", "Cy"] });
+  adaRoute.resolve({ recipients: onlyStopped ? ["Bo"] : ["Bo", "Cy"] });
   const summary = await run;
   boRoute.resolve({ recipients: ["Ada", "Cy"] });
 
@@ -462,9 +943,20 @@ test("Hub stops during routing preserve earlier posts and exclude only the stopp
   expect(prompts.Ada[1]).toContain('"roster":["Ada","Cy"]');
   expect(prompts.Ada[1]).toContain("Cy post 1");
   expect(prompts.Ada[1]).not.toContain("Bo post 1");
-  expect(prompts.Cy[1]).toContain("Ada post 1");
-  expect(events.filter(event => event.kind === "route").map(event => [event.from, event.recipients])).toEqual([
-    ["Ada", ["Cy"]], ["Cy", ["Ada"]],
+  expect(prompts.Cy).toHaveLength(onlyStopped ? 1 : 2);
+  if (!onlyStopped) expect(prompts.Cy[1]).toContain("Ada post 1");
+  const receipts = events.filter(event => event.kind === "route");
+  expect(receipts.map(({ from, via, recipients, text }) => [from, via, recipients, text])).toEqual([
+    ["Ada", "router", onlyStopped ? [] : ["Cy"], "Stopped peers were skipped."],
+    ["Bo", "router", [], "Sender stopped; nothing delivered."],
+    ["Cy", "router", ["Ada"], ""],
+  ]);
+  const scored = receipts.find(({ from }) => from === "Ada");
+  expect(scored?.considered).toBe(2);
+  expect(scored?.machineOnly).not.toBe(true);
+  expect(receipts.find(({ from }) => from === "Bo")).toMatchObject({ round: 1, machineOnly: true });
+  expect(events.filter(({ kind, from }) => kind === "error" && from === "Bo")).toEqual([
+    { kind: "error", from: "Bo", round: 1, text: "Worker was stopped in the Agent Hub." },
   ]);
   expect(summary).toContain("**Bo (round 1)**\n\n> Bo post 1");
   expect(summary).toContain("Bo (round 1): Worker was stopped in the Agent Hub.");
@@ -497,8 +989,12 @@ test("a Hub stop during a worker turn does not await or publish that worker's re
   stopped.abort();
   const summary = await run;
   late.resolve("late Bo post");
-  expect(events.filter(event => event.kind === "post").map(event => [event.from, event.text])).toEqual([["Ada", "Ada conclusion"]]);
-  expect(events.filter(event => event.kind === "route")).toEqual([]);
+  expect(events.filter(event => event.kind === "post").map(({ from, via, text }) =>
+    [from, via, text],
+  )).toEqual([["Ada", "direct", "Ada conclusion"]]);
+  expect(events.filter(event => event.kind === "route").map(({ from, via, recipients, text }) =>
+    [from, via, recipients, text],
+  )).toEqual([["Ada", "direct", [], "Directed post needs a valid, active peer and a message; nothing delivered."]]);
   expect(summary).not.toContain("**Bo");
   expect(finishes).toEqual([["Bo", true], ["Ada", false]]);
 });
@@ -593,11 +1089,11 @@ test("long posts survive routing, Unicode boundaries and final synthesis intact"
   const routed: [string, number][] = [];
   const oversized = "detailed-evidence".repeat(3000);
   const boundary = "x".repeat(1996);
-  const summary = await runSwarm(pair, {
+  const summary = await runSwarm({ ...pair, rounds: 3 }, {
     async open({ name }) {
       let turn = 0;
       return {
-        async ask() { return `${++turn} ${name === "Ada" ? oversized : `${boundary}😀z`}`; },
+        async ask() { return `${++turn === 2 ? "@*: " : ""}${turn} ${name === "Ada" ? oversized : `${boundary}😀z`}`; },
         finish() {},
       };
     },

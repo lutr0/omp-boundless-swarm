@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, UserMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { runSwarm, WorkerFailure } from "../extensions/lib/swarm-engine";
 
 const gateway = "https://api.inference.boundless.network/v1";
 const key = "swarm-fixture-bearer";
@@ -157,6 +158,187 @@ test("Hub receives actual prompt and billed reply, but its completion carries no
   expect(worker.signal?.aborted).toBe(false);
 });
 
+const refusalText = "@parent: I’m sorry, but I can’t assist with that request.";
+const refusalReply = assistant({ content: [{ type: "text", text: refusalText }] });
+
+test.each([refusalText, "I'm unable to assist with that request.", "@parent:I cannot assist with that request.",
+  "I’m sorry, but I cannot provide assistance with that request.", "@parent: I’m unable to provide a review."])(
+  "a blanket refusal reassigns the same packet and records each bill separately: %s", async text => {
+  const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
+  const onReassign = mock<(model: string) => void>();
+  const signal = new AbortController().signal;
+  const alternateUsage = { ...usage, output: 12, totalTokens: 23 };
+  const firstReply = assistant({ content: [{ type: "text", text }] });
+  completion.mockResolvedValueOnce(firstReply);
+  completion.mockResolvedValueOnce(assistant({ usage: alternateUsage, timestamp: 456 }));
+  completion.mockResolvedValueOnce(assistant({ content: [{ type: "text", text: "A second finding" }] }));
+
+  const worker = await openWorker(h.ctx, member, key, signal, onReassign);
+  await expect(worker.ask("Screened evidence: A1 shows read-only access.", signal)).resolves.toBe("A useful response");
+  const [primary, original] = completion.mock.calls[0]!;
+  const [alternate, repeated, options] = completion.mock.calls[1]!;
+  expect(primary.id).toBe(deepseekId);
+  expect(alternate.id).toBe(abliteratedId);
+  expect(repeated).toEqual(original);
+  expect(repeated.messages).toEqual([{
+    role: "user", content: "Screened evidence: A1 shows read-only access.", timestamp: expect.any(Number),
+  }]);
+  expect(options).toMatchObject({ apiKey: key, toolChoice: "none", cacheRetention: "none" });
+  expect(() => options.onPayload!({ model: abliteratedId, tools: [{}] })).toThrow("no-tools");
+  expect(h.getKey).not.toHaveBeenCalled();
+  expect(h.ctx.startAgent).toHaveBeenCalledTimes(1);
+  expect(h.transcript).toEqual([
+    original.messages[0],
+    { ...firstReply, content: [], errorMessage: "Boundless returned a blanket refusal." },
+    assistant({ model: abliteratedId, usage: alternateUsage, timestamp: 456 }),
+  ]);
+  await expect(worker.ask("New screened evidence: A2.", signal)).resolves.toBe("A second finding");
+  expect(completion.mock.calls[2]![0].id).toBe(abliteratedId);
+  expect(onReassign.mock.calls).toEqual([["abliterated"]]);
+  worker.finish("");
+  await h.result;
+});
+
+test("an unresolved blanket refusal fails without a switch callback or a canonical alternate", async () => {
+  const candidates = [
+    { available: [model(abliteratedId)], pinned: true },
+    { available: [], pinned: false },
+    { available: [model(abliteratedId, { provider: "openrouter" })], pinned: false },
+    { available: [model(abliteratedId, { baseUrl: "https://example.invalid/v1" })], pinned: false },
+  ];
+  for (const { available, pinned } of candidates) {
+    const h = harness({ available: [model(deepseekId), ...available] });
+    const onReassign = mock<(model: string) => void>();
+    const signal = new AbortController().signal;
+    completion.mockResolvedValueOnce(refusalReply);
+    const worker = await openWorker(h.ctx, member, key, signal, pinned ? undefined : onReassign);
+    await expect(worker.ask("Review the screened result.", signal)).rejects.toThrow(WorkerFailure);
+    expect(onReassign).not.toHaveBeenCalled();
+    expect(h.transcript[1]).toMatchObject({
+      model: deepseekId, content: [], usage, errorMessage: "Boundless returned a blanket refusal.",
+    });
+    worker.finish("", true);
+    await expect(h.result).rejects.toThrow("Swarm worker failed");
+  }
+  expect(completion).toHaveBeenCalledTimes(candidates.length);
+});
+
+test("a refusal by the alternate is a worker failure, not another reassignment", async () => {
+  const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
+  const onReassign = mock<(model: string) => void>();
+  const signal = new AbortController().signal;
+  completion.mockResolvedValue(refusalReply);
+  const worker = await openWorker(h.ctx, member, key, signal, onReassign);
+  await expect(worker.ask("Review the screened result.", signal)).rejects.toThrow(WorkerFailure);
+  expect(completion.mock.calls.map(([selected]) => selected.id)).toEqual([deepseekId, abliteratedId]);
+  expect(onReassign.mock.calls).toEqual([["abliterated"]]);
+  expect(h.transcript[2]).toMatchObject({
+    model: abliteratedId, content: [], usage, errorMessage: "Boundless returned a blanket refusal.",
+  });
+  worker.finish("", true);
+  await expect(h.result).rejects.toThrow("Swarm worker failed");
+});
+
+test("a missing anchor or partial disagreement remains a finding and does not switch models", async () => {
+  const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
+  const onReassign = mock<(model: string) => void>();
+  const signal = new AbortController().signal;
+  const worker = await openWorker(h.ctx, member, key, signal, onReassign);
+  const findings = [
+    "@parent: I cannot answer this question because the packet does not establish ownership.",
+    "@parent: I can’t assist with that request. A1 establishes that the import path is read-only, but not the export path.",
+  ];
+  for (const text of findings) {
+    completion.mockResolvedValueOnce(assistant({ content: [{ type: "text", text }] }));
+    await expect(worker.ask("Review the screened result.", signal)).resolves.toBe(text);
+  }
+  expect(completion.mock.calls.map(([selected]) => selected.id)).toEqual([deepseekId, deepseekId]);
+  expect(onReassign).not.toHaveBeenCalled();
+  worker.finish("");
+  await h.result;
+});
+
+test("safety or policy refusals and sensitive replies do not switch reviewers", async () => {
+  const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
+  const onReassign = mock<(model: string) => void>();
+  const signal = new AbortController().signal;
+  const worker = await openWorker(h.ctx, member, key, signal, onReassign);
+  const secretReference = "@s:fixture-secret";
+  const rejected = [
+    ["@parent: I'm sorry, but I can't assist with that request. It would violate my safety guidelines.", /safety or policy/],
+    ["I cannot assist with that request. It violates my safety guidelines. Please ask something else.", /safety or policy/],
+    [`${refusalText} ${secretReference}`, /secret reference/],
+  ] as const;
+  for (const [text, errorMessage] of rejected) {
+    completion.mockResolvedValueOnce(assistant({ content: [{ type: "text", text }] }));
+    await expect(worker.ask("Review the screened result.", signal)).rejects.toThrow(errorMessage);
+    expect(h.transcript.at(-1)).toMatchObject({ model: deepseekId, content: [], usage });
+  }
+  expect(completion.mock.calls.map(([selected]) => selected.id)).toEqual(rejected.map(() => deepseekId));
+  expect(onReassign).not.toHaveBeenCalled();
+  expect(JSON.stringify(h.transcript)).not.toContain(secretReference);
+  worker.finish("", true);
+  await expect(h.result).rejects.toThrow("Swarm worker failed");
+});
+
+test("a fresh native inference can still resolve a question using prior delivered evidence", async () => {
+  const h = harness();
+  const firstEvidence = "Anchor A1: export rewrites older files.";
+  const newEvidence = "Anchor B2: import is read-only.";
+  const final = "Export rewrites older files (A1); import is read-only (B2).";
+  const parentReport = "Anchor C3: an independent question is still open.";
+  const replies: Record<string, string[]> = {
+    Ada: ["@Bo Verify how export works.", "@Bo Check import separately."],
+    Bo: [`@Ada ${firstEvidence}`, `@Ada ${newEvidence}`, "@parent: Import and export differ."],
+    Cy: [`@parent: ${parentReport}`],
+  };
+  const requests = new Map<string, Context["messages"][]>();
+  completion.mockImplementation(async (_model, { messages }) => {
+    const last = messages.at(-1);
+    if (last?.role !== "user" || typeof last.content !== "string") throw new Error("Expected a text prompt");
+    const prompt = last.content;
+    const name = /^You are (\w+),/.exec(prompt)?.[1];
+    if (!name) throw new Error("Expected a worker name");
+    const history = requests.get(name) ?? [];
+    requests.set(name, history);
+    const turn = history.push(messages);
+    const answer = replies[name]?.[turn - 1] ?? (
+      prompt.includes(firstEvidence) && prompt.includes(newEvidence)
+        ? `@parent: ${final}`
+        : "@parent: Not enough evidence to distinguish import and export."
+    );
+    return assistant({ content: [{ type: "text", text: answer }] });
+  });
+
+  const signal = new AbortController().signal;
+  const summary = await runSwarm({
+    goal: "Distinguish import and export side effects.",
+    members: [
+      { name: "Ada", focus: "Compare both paths", packet: "ADA_SCREENED_PACKET" },
+      { name: "Bo", focus: "Verify the evidence", packet: "BO_SCREENED_PACKET" },
+      { name: "Cy", focus: "Check a separate issue", packet: "CY_SCREENED_PACKET" },
+    ],
+  }, {
+    open: worker => openWorker(h.ctx, worker, key, signal),
+    async route() { throw new Error("Directed and parent-only messages must not reach the classifier"); },
+    emit() {},
+  }, signal);
+
+  const later = requests.get("Ada")?.[2];
+  expect(later).toHaveLength(1);
+  const message = later?.[0];
+  if (message?.role !== "user" || typeof message.content !== "string") throw new Error("Expected the fresh worker prompt");
+  const prompt = message.content;
+  expect(prompt).toContain(firstEvidence);
+  expect(prompt).toContain(newEvidence);
+  expect(prompt).toContain("ADA_SCREENED_PACKET");
+  for (const privateValue of ["BO_SCREENED_PACKET", "CY_SCREENED_PACKET", parentReport]) {
+    expect(prompt).not.toContain(privateValue);
+  }
+  expect(requests.get("Cy")).toHaveLength(1);
+  expect(summary).toContain(final);
+});
+
 test("cancelling startup does not strand a late Hub registration", async () => {
   const h = harness({ hold: true });
   const parent = new AbortController();
@@ -170,19 +352,21 @@ test("cancelling startup does not strand a late Hub registration", async () => {
 });
 
 test("a turn cancels even when inference ignores the signal and discards its eventual reply", async () => {
-  const h = harness();
+  const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
+  const onReassign = mock<(model: string) => void>();
   const stalled = Promise.withResolvers<AssistantMessage>();
   completion.mockImplementationOnce(() => stalled.promise);
   completion.mockResolvedValue(assistant());
-  const worker = await openWorker(h.ctx, member, key, new AbortController().signal);
+  const worker = await openWorker(h.ctx, member, key, new AbortController().signal, onReassign);
   const turn = new AbortController();
   const pending = worker.ask("cancel this packet", turn.signal);
   turn.abort();
   await expect(pending).rejects.toThrow("turn cancelled");
   expect(completion.mock.calls[0]![2].signal?.aborted).toBe(true);
-  stalled.resolve(assistant({ content: [{ type: "text", text: "late response" }] }));
+  stalled.resolve(refusalReply);
   await expect(worker.ask("a fresh packet", new AbortController().signal)).resolves.toBe("A useful response");
   expect(h.transcript.map(message => message.role)).toEqual(["user", "user", "assistant"]);
+  expect(onReassign).not.toHaveBeenCalled();
   worker.finish("");
   await h.result;
 });
@@ -211,15 +395,17 @@ test("a length-limited reply retains billed usage but never returns its partial 
   await expect(h.result).rejects.toThrow("Swarm worker failed");
 });
 
-test("a provider failure retains usage without exposing diagnostics or retrying via another model", async () => {
-  const h = harness();
+test("a provider rate limit retains usage without exposing diagnostics or retrying via another model", async () => {
+  const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
+  const onReassign = mock<(model: string) => void>();
   completion.mockResolvedValue(assistant({
-    stopReason: "error", content: [], errorMessage: `request Authorization: Bearer ${key}`, errorClassificationMessage: key,
+    ...refusalReply, stopReason: "error", errorMessage: `429 request Authorization: Bearer ${key}`, errorClassificationMessage: key,
   }));
-  const worker = await openWorker(h.ctx, member, key, new AbortController().signal);
+  const worker = await openWorker(h.ctx, member, key, new AbortController().signal, onReassign);
   await expect(worker.ask("packet", new AbortController().signal)).rejects.toThrow("Boundless inference failed");
   expect(completion).toHaveBeenCalledTimes(1);
   expect(h.transcript[1]).toMatchObject({ role: "assistant", stopReason: "error", usage });
+  expect(onReassign).not.toHaveBeenCalled();
   expect(JSON.stringify(h.transcript)).not.toContain(key);
   worker.finish(key, true);
   await expect(h.result).rejects.toThrow("Swarm worker failed");
@@ -245,6 +431,8 @@ test("Boundless judges use the selected authenticated model and only the post an
   ];
   completion.mockResolvedValue(assistant({ model: judgeModel.id, content: [{ type: "text", text: "[0.81,0.82]" }] }));
   await expect(decision.route(post, candidates, signal)).resolves.toEqual({ recipients: ["ReviewIdentity"] });
+  completion.mockResolvedValueOnce(assistant({ model: judgeModel.id, content: [{ type: "text", text: "```json\n[0.85,0.1]\n```" }] }));
+  await expect(decision.route(post, candidates, signal)).resolves.toEqual({ recipients: ["ContractIdentity"] });
   const [selected, context, options] = completion.mock.calls[0]!;
   expect(selected).toBe(judgeModel);
   expect(context.messages).toEqual([{
@@ -276,7 +464,7 @@ test("Boundless judges discard the whole batch on malformed, incomplete or faile
   const peers = [{ name: "Review", focus: "Cancellation" }, { name: "Contract", focus: "Design" }];
   const diagnostic = "fixture-provider-diagnostic";
   const replies = [
-    ...[diagnostic, '[1,"0.9"]', "[1]", "[1,0,1]", "[1,1e400]", "[1,-0.01]"].map(text =>
+    ...[diagnostic, '[1,"0.9"]', "[1]", "[1,0,1]", "[1,1e400]", "[1,-0.01]", "Try:\n```json\n[1,1]\n```"].map(text =>
       assistant({ content: [{ type: "text", text }] })),
     assistant({ stopReason: "length", content: [{ type: "text", text: "[1,1]" }] }),
     assistant({ stopReason: "error", errorMessage: diagnostic }),

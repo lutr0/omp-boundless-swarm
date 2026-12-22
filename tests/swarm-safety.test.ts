@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@oh-my-pi/pi-coding-agent";
@@ -126,8 +126,8 @@ test("native OMP restores a secret for a local tool but refuses it in swarm rese
       for (const message of body.messages) {
         if (message.role === "tool" && message.tool_call_id) results.set(message.tool_call_id, JSON.stringify(message.content ?? ""));
       }
-      const last = body.messages.at(-1);
-      const prompt = last?.role === "user" ? JSON.stringify(last.content ?? "") : "";
+      // The visible request precedes OMP's hidden coordination notice.
+      const prompt = body.messages.at(-1)?.role === "user" ? JSON.stringify(body.messages) : "";
       const placeholder = prompt.match(/\$\$(?:SEC\d+|SWARMFIXTURE_[A-Z0-9]{12}(?::[ULCM])?)\$\$/)?.[0];
       if (placeholder) redacted = !prompt.includes(passphrase);
       const call = (index: number, id: string, name: string, args: object) => ({
@@ -191,7 +191,15 @@ test("native OMP restores a secret for a local tool but refuses it in swarm rese
     expect(redacted).toBe(true);
     expect(results.get("call_probe")?.includes("Fixture restored locally.")).toBe(true);
     expect(results.get("call_swarm")?.includes(blocked)).toBe(true);
-    await expect(stat(join(dir, ".omp/agent/swarm"))).rejects.toMatchObject({ code: "ENOENT" });
+    const dirpath = join(dir, ".omp/agent/swarm");
+    const files = await readdir(dirpath);
+    expect(files.some(file => file.endsWith(".live"))).toBe(false);
+    const artifacts = (await Promise.all(files.map(file => Bun.file(join(dirpath, file)).text()))).join("\n");
+    expect(artifacts).not.toContain(passphrase);
+    expect(artifacts).not.toContain("Local-only input");
+    expect(artifacts).not.toContain("$$");
+    expect(artifacts).not.toContain('"kind":"start"');
+    expect(artifacts).toContain('"state":"failed"');
   } finally {
     server.stop(true);
     await rm(dir, { recursive: true, force: true });

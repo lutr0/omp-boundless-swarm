@@ -1,11 +1,13 @@
 local tern = require("tern")
 local nav = require("./navigation")
+local stream = require("./stream")
 local ui = tern.ui
 local node, span = ui.node, ui.span
 
 local M = {}
 
 local state_words = {
+	unconfirmed = { "Unconfirmed", "muted" },
 	queued = { "Queued", "pending" }, running = { "Running", "accent" }, review = { "In review", "info" },
 	complete = { "Complete", "success" }, failed = { "Failed", "error" }, cancelled = { "Cancelled", "warning" },
 }
@@ -14,16 +16,16 @@ local event_words = {
 	post = { "Post", "muted", "message" }, route = { "Route", "info", "branch" },
 	error = { "Error", "error", "warn" }, state = { "State", "muted", "activity" }, close = { "Closed", "muted", "lock" },
 }
-local tab_words = { agents = "Agents", timeline = "Timeline", routes = "Routes", evidence = "Evidence" }
-local small_tabs = { agents = "Agents", timeline = "Log", routes = "Routes", evidence = "Evidence" }
-local filter_words = { all = "All", posts = "Posts", routes = "Routes", lifecycle = "State", delivery = "Delivery", blockers = "Blockers" }
+local tab_words = { feed = "Feed", agents = "Agents", timeline = "Timeline", routes = "Routes", evidence = "Evidence" }
+local small_tabs = { feed = "Feed", agents = "Team", timeline = "Log", routes = "Routes", evidence = "Evidence" }
+local filter_words = { all = "All", posts = "Posts", routes = "Routes", lifecycle = "State", delivery = "Delivery", blockers = "Issues" }
 local context_notes = {
 	agents = "Worker state is reported by the run. Select a worker to inspect its activity.",
 	timeline = "Newest first · Select an event to read the original report.",
-	routes = "Directed deliveries between peers, grouped by sender and recipient.",
-	delivery = "Run-level state and final delivery. Wave endings do not close the run.",
-	posts = "Worker and coordinator reports, not independently verified test results.",
-	blockers = "Recorded errors and failed states. Later events may show a recovery.",
+	routes = "Peer inbox deliveries, not acknowledgements. For all receipts use Feed → Routes; for parent-only reports use Feed → Posts.",
+	delivery = "Coordinator reports, wave outcomes and the final run outcome. A wave ending does not close the run.",
+	posts = "Worker and coordinator reports, not independently verified results.",
+	blockers = "Recorded errors and failed states or waves. Later events may show a recovery.",
 }
 
 local function row(key, children, props)
@@ -76,62 +78,109 @@ local function time(at, full)
 	return os.date(if full then "!%Y-%m-%d %H:%M:%S UTC" else "!%H:%M:%S", math.floor(at / 1000))
 end
 
-local function closed_status(data)
+local function closed_state(data)
 	local state = data.closed.state or data.run_state
-	if state == "complete" or state == "failed" or state == "cancelled" then return state_words[state] end
+	return if state == "complete" or state == "failed" or state == "cancelled" then state else nil
+end
+
+local function closed_status(data)
+	local state = closed_state(data)
+	if state == "complete" and #data.blockers > 0 then
+		return { "Complete with issues", "warning", "Review recorded issues before relying on the result." }
+	end
+	if state then return state_words[state] end
 	return { "Closed", "muted" }
 end
 
-local function header(state, narrow)
+local function header(state, cols)
 	local data = state.data
 	local status = if state.invalid then { "Invalid feed", "error" }
 		elseif state.read_error then { "Unavailable", "warning" }
+		elseif data.loading then { "Indexing", "pending" }
 		elseif data.closed then closed_status(data)
-		else { "Following", "accent", "Reading this file for new events; the producer may no longer be running." }
+		elseif state.pin then { "Live intake", "accent", "New events are still being indexed." }
+		else { "Following", "accent", "Reading appended records. Producer liveness is not inferred." }
 	local latest = data.events[#data.events]
-	local subtitle = { span(if state.id then state.id:sub(1, 8) else "Read-only viewer", "mono muted") }
-	if latest then
-		table.insert(subtitle, span("  ·  Last event ", "muted"))
-		table.insert(subtitle, span(time(latest.at, false) .. " UTC", "mono muted"))
-	elseif state.id then
-		table.insert(subtitle, span("  ·  Read-only viewer", "muted"))
+	local title = { span("Swarm Board", "title") }
+	if state.id and cols >= 60 then table.insert(title, span("   /   " .. state.id:sub(1, 8), "mono muted")) end
+	local items = { text("title", title, nil, { grow = 1, wrap = "none" }) }
+	if latest and cols >= 96 then
+		local line = { span(time(latest.at, false) .. " UTC", "mono muted") }
+		local reported = not data.closed and state_words[data.run_state]
+		if reported then
+			table.insert(line, span("    Last reported: ", "muted"))
+			table.insert(line, span(reported[1], reported[2]))
+		end
+		table.insert(items, text("time", line, nil, { title = time(latest.at, true) }))
 	end
-	local reported = not data.closed and state_words[data.run_state]
-	local line = reported and { span("Last reported: ", "muted"), span(reported[1], reported[2]) }
-	if line and not narrow then
-		table.insert(subtitle, "  ·  ")
-		for _, part in ipairs(line) do table.insert(subtitle, part) end
-	end
-	local identity = {
-		text("title", "Swarm Board", "title"),
-		text("meta", subtitle, nil, { title = if latest then time(latest.at, true) .. " · " .. state.id else state.id, wrap = "none" }),
-	}
-	if line and narrow then table.insert(identity, text("reported", line, nil, { wrap = "none" })) end
-	return row("heading", {
-		col("identity", identity, { gap = "none", grow = 1, min = { w = 0 } }),
-		badge("phase", status[1], status[2], status[3]),
-	}, { justify = "between", align = "center", gap = if narrow then "xs" else "md" })
+	if state.pin then table.insert(items, badge("pin", "Pinned", "warning")) end
+	table.insert(items, badge("phase", status[1], status[2], status[3]))
+	return row("heading", items, { align = "center", gap = "md", wrap = true, role = "sw-head" })
 end
 
-local function stats(data, narrow)
-	local complete = 0
-	for _, a in ipairs(data.agents) do if a.state == "complete" then complete += 1 end end
-	local boundary = data.boundary
-	local items = {
-		{ label = "Workers", value = number(#data.agents), sub = tostring(complete) .. " complete" },
-		{ label = "Wave", value = if boundary then number(boundary.wave or (if boundary.round > 0 then boundary.round else "—")) else "—",
-			sub = if boundary then (if boundary.kind == "done" then "Wave ended" else "Wave started") else "No wave yet" },
-	}
-	if not narrow then
-		table.insert(items, { label = "Deliveries", value = number(data.route_count), sub = tostring(#data.edges) .. " directed links" })
-		table.insert(items, { label = "Alerts", value = number(#data.blockers), sub = "Reported issues", tone = if #data.blockers > 0 then "error" else nil })
+local function outcome(data)
+	local event = data.closed
+	local title, summary, tone
+	if event then
+		local status = closed_status(data)
+		title, tone = "Run outcome", status[2]
+		local legacy = event.summary == "Swarm feed closed." or event.summary == "Closed." or event.summary == ""
+		if not legacy then
+			summary = event.summary
+		elseif not closed_state(data) then
+			summary = "No final status recorded."
+		end
+	elseif data.boundary and data.boundary.kind == "done" and data.boundary.state then
+		event = data.boundary
+		local word = state_words[event.state]
+		title, tone = if event.wave then "Wave " .. event.wave else "Wave", word[2]
+		summary = word[1] .. (if event.summary == "" then "" else " · " .. event.summary)
 	end
-	return node("stats", { key = "stats", items = items })
+	local issue = data.last_issue
+	if not summary and not issue and data.closed then
+		local state = closed_state(data)
+		if (state == "failed" or state == "cancelled") and data.boundary and data.boundary.kind == "done"
+			and data.boundary.state == state and data.boundary.summary ~= "" then
+			summary = data.boundary.summary
+		elseif state == "failed" then summary = "No failure reason recorded." end
+	end
+	if not summary and not issue then return nil end
+
+	local lines = {}
+	if summary then
+		table.insert(lines, text("summary", { span(title .. " · ", tone), span(summary) }, nil, { lines = 2 }))
+	end
+	if issue then
+		table.insert(lines, text("issue", { span("Last recorded issue · ", "warning"), span(issue.summary) }, nil, { lines = 2 }))
+	end
+	return row("outcome", {
+		col("copy", lines, { grow = 1, min = { w = 0 }, gap = "xs", role = "sw-outcome" }),
+		button("delivery", "Details", if summary then "outcome:" .. event.id else "issues", { size = "sm", variant = "quiet", icon = "arrow-right" }),
+	}, { align = "start" })
+end
+
+local function stats(data, cols)
+	local function stat(key, value, title, tone)
+		return text(key, { span(tostring(value), tone or "strong"), span(" " .. title, "muted") })
+	end
+	local latest = data.boundary
+	local items = { stat("workers", #data.agents, if #data.agents == 1 then "worker" else "workers"), stat("active", data.active, "active", "accent") }
+	if cols >= 64 then table.insert(items, stat("complete", data.completed, "complete", "success")) end
+	if latest and latest.wave and cols >= 56 then
+		table.insert(items, text("wave", { span("Wave ", "muted"), span(tostring(latest.wave), "strong") }))
+	end
+	if cols >= 48 then table.insert(items, stat("posts", #data.posts, if #data.posts == 1 then "post" else "posts")) end
+	table.insert(items, stat("sent", data.route_count, if cols < 50 then "sent" elseif data.route_count == 1 then "delivery" else "deliveries"))
+	if #data.blockers > 0 then
+		table.insert(items, button("issues", #data.blockers .. (if #data.blockers == 1 then " issue" else " issues"),
+			"issues", { size = "sm", variant = "quiet", tone = "error", title = "Recorded issue entries" }))
+	end
+	return row("stats", items, { gap = if cols < 65 then "sm" else "lg", align = "center", wrap = true })
 end
 
 local function tabs(state, compact)
 	local data = state.data
-	local counts = { agents = #data.agents, timeline = #data.events, routes = #data.edges, evidence = #data.blockers }
+	local counts = { feed = #data.stream, agents = #data.agents, timeline = #data.events, routes = #data.edges, evidence = #data.blockers }
 	local items = {}
 	for _, id in ipairs(nav.tabs) do
 		table.insert(items, { id = id, label = (if compact then small_tabs else tab_words)[id],
@@ -151,11 +200,17 @@ local function filters(state)
 	return node("tabs", { key = "filter", variant = "segmented", active = state[state.tab], items = items, aria = "Event filter" })
 end
 
+local function endpoint(name, worker)
+	return if worker then worker.label else name
+end
+
 local function scope(state)
-	if not state.focus and not state.edge then return nil end
-	local label = if state.focus then state.focus else state.edge.from .. " → " .. state.edge.to
+	local edge = state.edge
+	if not state.focus and not edge then return nil end
+	local label = if state.focus then state.focus.label
+		else endpoint(edge.from, edge.sender) .. " → " .. endpoint(edge.to, edge.recipient)
 	return row("scope", {
-		text("name", { span("Focus  ", "muted"), span(label, "strong") }, nil, { grow = 1, wrap = "none" }),
+		text("name", { span("Focus  ", "muted"), span(label, "strong") }, nil, { grow = 1, min = { w = 0 }, lines = 2 }),
 		button("clear", "Clear focus", "clear", { keys = { "esc" }, variant = "quiet", size = "sm", icon = "x" }),
 	}, { align = "center", justify = "between" })
 end
@@ -164,6 +219,7 @@ local columns = {
 	agents = {
 		{ id = "worker", head = "Worker", grow = 1, priority = 10 },
 		{ id = "state", head = "State", priority = 9 },
+		{ id = "work", head = "Current activity", grow = 2, priority = 5 },
 		{ id = "posts", head = "Posts", align = "end", mono = true, priority = 2 },
 	},
 	routes = {
@@ -179,14 +235,17 @@ local columns = {
 }
 
 local function lifecycle_state(event)
-	return if event.kind == "state" or event.kind == "close" then event.state else nil
+	return if event.kind == "state" or event.kind == "done" or event.kind == "close" then event.state else nil
 end
 
 local function event_style(event)
 	local kind = event_words[event.kind]
 	local state = lifecycle_state(event)
 	local word = state and state_words[state]
-	return if word then { word[1], word[2], kind[3] } else kind
+	if not word then return kind end
+	local label = if event.kind == "done" then "Wave " .. word[1]:lower()
+		elseif event.kind == "close" then "Run " .. word[1]:lower() else word[1]
+	return { label, word[2], kind[3] }
 end
 
 local function list(state, entries, selection)
@@ -197,22 +256,25 @@ local function list(state, entries, selection)
 		empty_text = "No workers have reported yet."
 		for _, item in ipairs(entries) do
 			local status = state_words[item.state] or { "Observed", "muted" }
-			local name = { span(item.name, "strong") }
+			local name = { span(item.label, "strong") }
 			if item.role then table.insert(name, span("  ·  " .. item.role, "muted")) end
 			table.insert(rows, { id = tostring(item.id), cells = { name,
-				{ text = status[1], dot = status[2], tone = status[2] }, tostring(item.posts) } })
+				{ text = status[1], dot = status[2], tone = status[2] },
+				if item.state == "running" and item.assignment then item.assignment else (item.last_state or item.last).summary,
+				tostring(item.posts) } })
 		end
 	elseif tab == "routes" then
 		empty_text = "No directed delivery has been recorded."
 		for _, item in ipairs(entries) do
-			local path = { span(item.from, "strong"), span("  →  ", "dim"), span(item.to, "strong") }
+			local path = { span(endpoint(item.from, item.sender), "strong"), span("  →  ", "dim"),
+				span(endpoint(item.to, item.recipient), "strong") }
 			table.insert(rows, { id = tostring(item.id), cells = { path, time(item.events[#item.events].at, false), tostring(#item.events) } })
 		end
 	else
 		empty_text = if tab == "evidence" then "Nothing recorded in this view." else "No events match this scope and filter."
 		for _, event in ipairs(entries) do
 			local style = event_style(event)
-			local summary = { span(event.from, "strong") }
+			local summary = { span(endpoint(event.from, event.author), "strong") }
 			if event.summary ~= "" then table.insert(summary, span("  ·  " .. event.summary, "muted")) end
 			table.insert(rows, { id = tostring(event.id), cells = {
 				time(event.at, false), { text = style[1], dot = style[2], tone = style[2] }, summary,
@@ -231,15 +293,20 @@ local function details(state, item, wide, keyboard)
 	local heading, meta, icon, tone, action, button_name
 	if state.tab == "agents" then
 		local status = state_words[item.state] or { "Observed", "muted" }
-		heading, meta, icon = item.name, item.role or "Worker", "user"
+		heading, meta, icon = item.label, item.role or "Worker", "user"
 		tone = status[2]
 		local facts = {
 			{ "State", span(status[1], status[2]) },
 			{ "Model", span(item.model or "Not reported", "mono") },
-			{ "Routes", span(item.sent .. " sent · " .. item.received .. " received", "mono") },
+			{ "Routes", span(item.sent .. " delivered · " .. item.received .. " received", "mono") },
 			{ "Last seen", span(time(item.last.at, true), "mono") },
 		}
 		table.insert(body, ui.kv(facts))
+		if item.assignment then
+			table.insert(body, ui.rule("Assignment"))
+			table.insert(body, text("assignment", item.assignment))
+		end
+		if item.last_state then table.insert(body, text("activity", item.last_state.summary, "muted")) end
 		if item.last_post and item.last_post.text ~= "" then
 			table.insert(body, ui.rule("Latest report"))
 			table.insert(body, text("report", item.last_post.summary, nil, { lines = 5 }))
@@ -248,24 +315,25 @@ local function details(state, item, wide, keyboard)
 			table.insert(body, ui.rule("Last reported issue"))
 			table.insert(body, text("issue", item.last_problem.summary, "error", { lines = 3 }))
 		end
-		action, button_name = "focus", "Focus timeline"
+		action, button_name = "focus", "Open worker feed"
 	elseif state.tab == "routes" then
 		local last = item.events[#item.events]
 		heading, meta, icon, tone = "Directed delivery", "Peer routing", "branch", "info"
 		table.insert(body, ui.kv({
-			{ "From", item.from }, { "To", item.to }, { "Delivered", number(#item.events) },
+			{ "From", endpoint(item.from, item.sender) }, { "To", endpoint(item.to, item.recipient) }, { "Delivered", number(#item.events) },
 			{ "First seen", span(time(item.events[1].at, true), "mono") },
 			{ "Last seen", span(time(last.at, true), "mono") },
 		}))
-		if last.text ~= "" then
+		local original = nav.original(state.data, last)
+		if original.text ~= "" then
 			table.insert(body, ui.rule("Latest delivery"))
-			table.insert(body, text("delivery", last.summary, nil, { lines = 5 }))
+			table.insert(body, text("delivery", original.summary, nil, { lines = 5 }))
 		end
 		action, button_name = "route", "Inspect route events"
 	else
 		local kind = event_words[item.kind]
 		heading, icon, tone = kind[1], kind[3], event_style(item)[2]
-		meta = { span("#" .. item.id, "mono"), span("  ·  " .. item.from, "muted") }
+		meta = { span("#" .. item.id, "mono"), span("  ·  " .. endpoint(item.from, item.author), "muted") }
 		local facts = { { "Time", span(time(item.at, true), "mono") } }
 		if item.round > 0 then table.insert(facts, { "Round", number(item.round) }) end
 		if item.wave then table.insert(facts, { "Wave", number(item.wave) }) end
@@ -273,10 +341,23 @@ local function details(state, item, wide, keyboard)
 		if status then table.insert(facts, { "State", span(state_words[status][1], state_words[status][2]) }) end
 		if item.role then table.insert(facts, { "Role", item.role }) end
 		if item.model then table.insert(facts, { "Model", span(item.model, "mono") }) end
-		if item.recipients and #item.recipients > 0 then table.insert(facts, { "To", table.concat(item.recipients, ", ") }) end
+		local receipt
+		if item.kind == "post" or item.kind == "route" then
+			local original, route, targets, channel = stream.delivery(state.data, item)
+			receipt = if route ~= original then route else nil
+			table.insert(facts, { "Delivery", channel })
+			local count = stream.recipient_count(route)
+			if count then table.insert(facts, { "Peers", count }) end
+			if targets then table.insert(facts, { "To", table.concat(targets, ", ") }) end
+			local mode = (route and route.via) or original.via
+			if mode then table.insert(facts, { "Via", stream.mode_name(mode) }) end
+		end
+		if item.assignment then table.insert(facts, { "Assignment", item.assignment }) end
 		table.insert(body, ui.kv(facts))
-		table.insert(body, ui.rule(if item.kind == "post" then "Reported text" else "Event text"))
-		local message, page, pages = nav.message(state, item)
+		if receipt and receipt.text ~= "" then table.insert(body, text("receipt", receipt.text, "muted")) end
+		local original = nav.original(state.data, item)
+		table.insert(body, ui.rule(if original.kind == "post" then "Original post" else "Event text"))
+		local message, page, pages = nav.message(state, original)
 		if pages > 1 then
 			table.insert(body, node("pager", { key = "text-pages", page = page, pages = pages, aria = "Event text pages" }))
 			table.insert(body, row("text-controls", {
@@ -288,7 +369,7 @@ local function details(state, item, wide, keyboard)
 			}, { align = "center", justify = "between", wrap = true }))
 		end
 		table.insert(body, text("message", if message ~= "" then message else "No additional text recorded.",
-			if message == "" then "muted" else nil, { measure = "prose" }))
+			if message == "" then "muted" else nil, { measure = "prose", role = "sw-body" }))
 	end
 	local card = ui.card(heading, body, { key = "card", meta = meta, icon = icon, tone = tone })
 	local children = { card }
@@ -306,16 +387,17 @@ local function route_graph(data, selected, wide)
 	local names, ids, links = {}, {}, {}
 
 	local function add_edge(link)
-		local left, right = ids[link.from], ids[link.to]
-		local extra = (if left then 0 else 1) + (if right or link.to == link.from then 0 else 1)
+		local sender, recipient = link.sender, link.recipient
+		local left, right = ids[sender], ids[recipient]
+		local extra = (if left then 0 else 1) + (if right or recipient == sender then 0 else 1)
 		if #links == max_edges or #names + extra > max_nodes then return false end
 		if not left then
-			table.insert(names, link.from)
-			ids[link.from] = #names
+			table.insert(names, sender.label)
+			ids[sender] = #names
 		end
-		if not right and link.to ~= link.from then
-			table.insert(names, link.to)
-			ids[link.to] = #names
+		if not right and recipient ~= sender then
+			table.insert(names, recipient.label)
+			ids[recipient] = #names
 		end
 		table.insert(links, link)
 		return true
@@ -330,11 +412,9 @@ local function route_graph(data, selected, wide)
 	if focused then
 		table.clear(names); table.clear(ids); table.clear(links)
 		add_edge(selected)
-		for _, link in ipairs(data.edges) do
+		for _, link in ipairs(selected.sender.links) do
 			if #links == max_edges then break end
-			if link ~= selected and (link.from == selected.from or link.to == selected.from) then
-				add_edge(link)
-			end
+			if link ~= selected then add_edge(link) end
 		end
 	end
 
@@ -342,11 +422,11 @@ local function route_graph(data, selected, wide)
 	for index, name in ipairs(names) do
 		-- Only short, inert aliases ever enter the chart source. Opaque IDs
 		-- and numeric delivery counts supply all Mermaid syntax.
-		local alias = if #name <= 18 and name:match("^[A-Za-z][A-Za-z0-9 _%-]*$") then name else "Peer " .. index
+		local alias = if #name <= 18 and name:match("^[A-Za-z][A-Za-z0-9 _:%-]*$") then name else "Peer " .. index
 		table.insert(source, string.format('p%d["%s"]', index, alias))
 	end
 	for _, link in ipairs(links) do
-		table.insert(source, string.format("p%d -->|%d| p%d", ids[link.from], #link.events, ids[link.to]))
+		table.insert(source, string.format("p%d -->|%d| p%d", ids[link.sender], #link.events, ids[link.recipient]))
 	end
 	table.insert(source, "```")
 	local diagram = ui.md(table.concat(source, "\n"), { run = false })
@@ -370,7 +450,9 @@ local function content(state, wide)
 		return empty("Could not read the feed", "It must be a readable, regular file, not a symbolic link.", "warn", "error", {
 			button("retry", "Retry", "retry", { icon = "repeat", keys = { "r" } }),
 		})
-	elseif #data.events == 0 and data.skipped == 0 then
+	elseif #data.events == 0 and data.skipped > 0 then
+		return empty("No valid events yet", "Waiting for the next complete record.", "warn", "warning")
+	elseif #data.events == 0 then
 		return col("waiting", {
 			node("shimmer", { key = "watch", text = "Waiting for the first event…" }),
 			text("sub", "The board updates as complete records are appended.", "muted"),
@@ -406,11 +488,14 @@ end
 
 function M.render(state, cx)
 	local wide = M.wide(cx)
-	local children = { header(state, not wide) }
+	local cols = cx.cols or 0
+	local children = { header(state, cols) }
 	local data = state.data
 	if not state.invalid then
-		table.insert(children, stats(data, not wide))
-		table.insert(children, tabs(state, (cx.cols or 0) < 65))
+		local result = outcome(data)
+		if result then table.insert(children, result) end
+		table.insert(children, stats(data, cols))
+		table.insert(children, tabs(state, cols < 78))
 	end
 	if data.skipped > 0 or (state.read_error and #data.events > 0) then
 		local warnings = {}
@@ -418,9 +503,13 @@ function M.render(state, cx)
 		if data.skipped > 0 then table.insert(warnings, data.skipped .. " invalid record(s) skipped.") end
 		table.insert(children, text("warning", table.concat(warnings, " "), "warning"))
 	end
-	local panel, graph = content(state, wide)
-	local body = if not graph then { panel } elseif wide then { graph, panel } else { panel, graph }
-	table.insert(children, node("scroll", { key = "body", variant = "bar", grow = 1, basis = 0, min = { h = 0 } }, body))
+	if state.tab == "feed" and not state.invalid and #data.events > 0 then
+		table.insert(children, stream.render(state, cx))
+	else
+		local panel, graph = content(state, wide)
+		local body = if graph then { panel, graph } else { panel }
+		table.insert(children, node("scroll", { key = "body", variant = "bar", grow = 1, basis = 0, min = { h = 0 } }, body))
+	end
 	local dock
 	if not state.invalid then
 		local compact = (cx.cols or 0) < 55
@@ -429,6 +518,13 @@ function M.render(state, cx)
 			span("enter", "key"), span(" inspect", "muted"),
 		}
 		local contextual = {}
+		if state.tab == "feed" then
+			table.insert(contextual, span("/", "key")); table.insert(contextual, span(" worker  ", "muted"))
+			table.insert(contextual, span("?", "key")); table.insert(contextual, span(" find  ", "muted"))
+			if state.pin or not data.closed then
+				table.insert(contextual, span("space", "key")); table.insert(contextual, span(if state.pin then " latest  " else " pause  ", "muted"))
+			end
+		end
 		if nav.choices(state) then
 			table.insert(contextual, span("f", "key")); table.insert(contextual, span(" filter  ", "muted"))
 		end
@@ -442,7 +538,7 @@ function M.render(state, cx)
 			dock = col("dock", { text("keys", legend) })
 		end
 	end
-	return { main = col("main", children, { gap = "md" }), dock = dock }
+	return { main = col("main", children, { gap = "sm", grow = 1, basis = 0, min = { h = 0 } }), dock = dock }
 end
 
 function M.wide(cx)

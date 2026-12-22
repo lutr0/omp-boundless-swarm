@@ -30,6 +30,7 @@ local function feed(path)
 end
 
 return {
+	directory = directory,
 	feed = feed,
 	is_directory = function(path) return directory ~= nil and path_form(path) == directory end,
 }

@@ -90,6 +90,21 @@ test("native swarm activation enforces operator options, checks both providers, 
       return { out, err };
     };
 
+    const roles = join(dir, "swarm/roles.yml");
+    expect((await run(["/swarm-roles init"])).out).toContain("Created");
+    expect((await run(["/swarm-roles"])).out).toContain("critic");
+    await writeFile(roles, "red-team: {model: abliterated, instructions: Check negative cases.}");
+    expect((await run(["/swarm-roles init"])).out).toContain("left unchanged");
+    expect((await run(["/swarm-roles"])).out).toContain("red-team");
+    expect((await run(["/swarm --roles=analyst,red-team Compare two collection types."])).err).toContain("Authenticated Boundless model unavailable: boundless/deepseek-v4.1-flash-1214-abliterated");
+    expect((await run(["/swarm --roles=missing,critic Compare two collection types."])).err).toContain("Unknown discussion role");
+    await writeFile(roles, "critic: {model: abliterated}");
+    expect((await run(["/swarm --goal Compare two collection types."])).err).toContain("Authenticated Boundless model unavailable");
+    await writeFile(roles, 'analyst: {model: "@nonexistent-role"}');
+    expect((await run(["/swarm --goal Compare two collection types."])).err).toContain("must resolve");
+    await writeFile(roles, "{}");
+    expect(receipts).toEqual([]);
+
     const flagged = "/swarm --abliterated Compare two collection types (fixture abliterated member).";
     const [fromStdin, fromOptionValue] = await Promise.all([
       run([], flagged),
@@ -102,13 +117,13 @@ test("native swarm activation enforces operator options, checks both providers, 
 
     const feedDir = join(dir, ".omp/agent/swarm");
     let feedId: string | undefined;
-    for (const [prompt, expected, withBoundless, noFeed, keyword] of [
+    for (const [prompt, expected, withBoundless, keyword] of [
       ["Compare two collection types without calling any other provider.", "Use /swarm <goal> to explicitly request a Boundless swarm"],
       ["Compare two collection types using `swarm` as a label", "Use /swarm <goal> to explicitly request a Boundless swarm"],
       ["Compare two collection types using this label:\n\n    swarm", "Use /swarm <goal> to explicitly request a Boundless swarm"],
       ["/forge-swarm", "Use /swarm <goal> to explicitly request a Boundless swarm"],
-      ["/swarm Compare two collection types (fixture abliterated member, --abliterated).", "The abliterated model requires explicit operator opt-in", false, true],
-      ["orchestrate and swarm: Compare two collection types.", "Authenticated Boundless model unavailable", false, false, true],
+      ["/swarm Compare two collection types (fixture abliterated member).", "Authenticated Boundless model unavailable: boundless/deepseek-v4.1-flash-1214-abliterated"],
+      ["orchestrate and swarm: Compare two collection types.", "Authenticated Boundless model unavailable", false, true],
       ["/swarm Compare two collection types.", "Authenticated Boundless model unavailable"],
       ["/swarm Compare two collection types.", "No TypeSafe credential is available in OMP.", true],
       [flagged, "No TypeSafe credential is available in OMP.", true],
@@ -133,7 +148,7 @@ test("native swarm activation enforces operator options, checks both providers, 
       expect(receipts, diagnostic).toHaveLength(1);
       const receipt = receipts[0]!;
       expect(receipt, diagnostic).toContain(expected);
-      if (noFeed) expect(existsSync(feedDir), diagnostic).toBe(false);
+      if (!keyword && !prompt.startsWith("/swarm ")) expect(existsSync(feedDir), diagnostic).toBe(false);
       if (withBoundless) {
         feedId = /Swarm feed: ([0-9a-f-]{36})/.exec(receipt)?.[1];
         expect(feedId, diagnostic).toBeDefined();
@@ -143,15 +158,26 @@ test("native swarm activation enforces operator options, checks both providers, 
     }
 
     const previewCommand = `/swarm-feed ${feedId}`;
-    const [preview, noFeed, jsonPreview, jsonError] = await Promise.all([
+    const short = feedId!.slice(0, 8).toUpperCase();
+    const [preview, shortPreview, noFeed, jsonPreview, jsonError, listed, saved, split, board] = await Promise.all([
       run([previewCommand]),
+      run([`/swarm-feed ${short}`]),
       run(["/swarm-feed"]),
       run(["--mode", "json", previewCommand]),
       run(["--mode", "json", "/swarm-feed not-an-id"]),
+      run(["/swarm-board list"]),
+      run([`/swarm-board ${short}`]),
+      run([`/swarm-feed ${short} --split`]),
+      run([`/swarm-feed ${short} --board`]),
     ]);
     expect(preview.out).toContain("ERROR Swarm: No TypeSafe credential is available in OMP.");
+    expect(shortPreview.out).toEqual(preview.out);
+    expect(split.err).toContain("A Tern pane is required");
+    expect(board.err).toContain("A Tern pane is required");
     expect(noFeed.err).toContain("No swarm feed in this session.");
     expect(jsonError.err).toContain("Invalid swarm feed ID");
+    expect(listed.out).toContain("No live swarms");
+    expect(saved.err).toContain("A Tern pane is required");
     for (const { out } of [jsonPreview, jsonError]) {
       for (const line of out.split("\n").filter(Boolean)) JSON.parse(line);
     }

@@ -71,7 +71,7 @@ export class Investigation {
     project: { questions: new Set(), references: [] },
   };
 
-  prepare(plan: Plan, research: Research): { plan: Plan; fresh: number; total: number; references: string } {
+  prepare(plan: Plan, research: Research) {
     validatePlan(plan);
     const scope = research?.scope;
     if (scope !== "public" && scope !== "project") throw new Error("Select one research scope: public or project.");
@@ -118,7 +118,7 @@ export class Investigation {
     }
     if (pending.size === 0) throw new Error("A research wave needs at least one distinct new source excerpt.");
 
-    const assignedFresh = new Set<string>();
+    const anchors = new Map<string, string>();
     const members = plan.members.map((member, index) => {
       if (member.packet !== undefined) throw new Error("Research members must use sourceIds, not caller-supplied packets.");
       if (!Array.isArray(member.sourceIds) || member.sourceIds.length === 0) {
@@ -131,15 +131,14 @@ export class Investigation {
           throw new Error("A research member's source IDs must be valid and unique.");
         }
         assigned.add(id);
-        const fresh = pending.get(id);
-        if (fresh) {
-          sources.push(fresh);
-          assignedFresh.add(id);
-        } else {
+        let source = pending.get(id);
+        if (!source) {
           const previous = this.#sources.get(id);
           if (previous?.scope !== scope) throw new Error("A research member can only reference known sources from the current scope.");
-          sources.push(previous.source);
+          source = previous.source;
         }
+        sources.push(source);
+        anchors.set(id, source.anchor);
       }
       const skeptic = index === plan.members.length - 1;
       const focus = skeptic && !followup
@@ -148,13 +147,16 @@ export class Investigation {
       const packet = JSON.stringify({ scope, challenge, sources });
       return {
         name: member.name,
+        ...(member.handoff === undefined ? {} : { handoff: member.handoff }),
         ...(member.model === undefined ? {} : { model: member.model }),
         focus,
         researchRole: mission(index, skeptic, followup),
         packet,
       };
     });
-    if (assignedFresh.size !== pending.size) throw new Error("Assign every new research source to at least one member.");
+    for (const id of pending.keys()) {
+      if (!anchors.has(id)) throw new Error("Assign every new research source to at least one member.");
+    }
 
     // Commit only after the full wave and every packet have passed validation.
     for (const [id, source] of pending) {
@@ -168,6 +170,7 @@ export class Investigation {
       plan: { goal: question, ...(plan.rounds === undefined ? {} : { rounds: plan.rounds }), members },
       fresh: pending.size,
       total: ledger.references.length,
+      anchors,
       references: ledger.references.join("\n"),
     };
   }

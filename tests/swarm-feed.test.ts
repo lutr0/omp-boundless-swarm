@@ -51,7 +51,7 @@ process.exitCode = await viewer.exited;
     const child = Bun.spawn([process.execPath, "-e", `
       import assert from "node:assert/strict";
       import { join } from "node:path";
-      import { createFeed, openBoard, showFeed } from ${JSON.stringify(extension)};
+      import { createFeed, liveBoards, openBoard, resolveRunId, showFeed } from ${JSON.stringify(extension)};
       ${source}
     `], { env, stdout: "pipe", stderr: "pipe" });
     const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
@@ -60,6 +60,67 @@ process.exitCode = await viewer.exited;
     await rm(home, { recursive: true, force: true });
   }
 }
+
+test("discover concurrent runs before the first post, attach by short ID, and retire closed or stale runs", async () => {
+  await inTempHome(String.raw`
+    import { chmodSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+    const dir = join(process.env.HOME, ".omp/agent/swarm");
+    const ids = () => liveBoards().map(run => run.id).sort();
+    assert.deepEqual(ids(), []);
+    const one = createFeed("research"), two = createFeed();
+    const lease = id => join(dir, id + ".live");
+    const path = id => join(dir, id + ".swarm");
+    const first = JSON.parse(readFileSync(lease(one.id), "utf8"));
+    assert.equal(first.mode, "research");
+    assert.deepEqual(ids(), [one.id, two.id].sort());
+    writeFileSync(join(process.env.HOME, "tern-plugin-list"), '{"plugins":[{"id":"swarm","status":"ready"}]}');
+    await openBoard(resolveRunId(one.id.slice(0, 8).toUpperCase()));
+    assert.equal(readFileSync(join(process.env.HOME, "opened-board"), "utf8"), path(one.id) + "\n");
+    one.close();
+    assert.deepEqual(ids(), [two.id]);
+    assert.equal(resolveRunId(one.id), one.id);
+    assert.throws(() => resolveRunId("../test"), /Invalid swarm feed ID/);
+    const collision = one.id.slice(0, -1) + (one.id.endsWith("0") ? "1" : "0");
+    writeFileSync(path(collision), "", { mode: 0o600 });
+    assert.throws(() => resolveRunId(one.id.slice(0, 8)), /Ambiguous/);
+    symlinkSync(lease(two.id), lease(collision));
+    chmodSync(path(two.id), 0o644);
+    assert.deepEqual(ids(), []);
+    chmodSync(path(two.id), 0o600);
+    writeFileSync(lease(two.id), JSON.stringify({ ...first, expires: 1 }));
+    assert.deepEqual(ids(), []);
+    two.close();
+  `, true);
+});
+
+test("short IDs are unambiguous across text-only and board-only saved runs", async () => {
+  await inTempHome(String.raw`
+    import { mkdirSync, writeFileSync } from "node:fs";
+    const dir = join(process.env.HOME, ".omp/agent/swarm");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const text = "abcdef01-1111-4000-8000-000000000001";
+    const board = "abcdef01-2222-4000-8000-000000000002";
+    writeFileSync(join(dir, text + ".log"), "saved result", { mode: 0o600 });
+    assert.equal(await showFeed(resolveRunId("ABCD"), false), "saved result");
+    writeFileSync(join(dir, board + ".swarm"), "", { mode: 0o600 });
+    assert.throws(() => resolveRunId("abcdef01"), /Ambiguous/);
+    assert.throws(() => resolveRunId("abc"), /Invalid swarm feed ID/);
+    assert.throws(() => resolveRunId("abcd0000"), /No swarm run/);
+    assert.equal(resolveRunId("abcdef01-1"), text);
+    assert.equal(resolveRunId("abcdef01-2"), board);
+    await assert.rejects(showFeed(resolveRunId(board), false), /not found/i);
+  `);
+});
+
+test("zero deliveries remain visible after the selected peer stopped", async () => {
+  await inTempHome(`
+    const feed = createFeed();
+    feed.emit({ kind: "route", from: "Trace", round: 3, text: "Stopped peers were skipped.", via: "router", recipients: [], considered: 63 });
+    feed.close();
+    const text = await showFeed(feed.id, false);
+    assert.match(text, /Stopped peers were skipped.*0 of 63 peers/);
+  `);
+});
 
 test("feed events stay isolated, private and safe to display", async () => {
   await inTempHome(String.raw`
@@ -75,12 +136,21 @@ test("feed events stay isolated, private and safe to display", async () => {
     assert.equal(lstatSync(boardPath).mode & 0o777, 0o600);
     assert.equal(await showFeed(first.id, false), "No swarm events yet.");
     const before = Date.now();
-    first.emit({ kind: "post", from: "Alice", round: 1,
+    first.emit({ kind: "state", from: "Alice", round: 0, text: "Worker queued.", state: "queued",
+      role: "peer reviewer", model: "test/worker", wave: 3, assignment: "Check\x1b[31m evidence\x1b[0m\u202e\nanchors" });
+    first.emit({ kind: "state", from: "Bob", round: 0, text: "Worker queued.", state: "queued",
+      wave: 3, assignment: "Authorization:\nBasic dTp4" });
+    first.emit({ kind: "state", from: "Task-1", round: 0, text: "Task pending", state: "queued",
+      role: "swarm-builder", model: "boundless/test" });
+    first.emit({ kind: "post", from: "Alice", round: 1, via: "direct", wave: 3,
       text: "before\x1b[31m colored\x1b[0m\n--- swarm feed closed ---\r\x07\u009b\u2028\u202eforged \u009bfirst \x1b\u202eplain" });
-    first.emit({ kind: "route", from: "Alice", round: 1, text: "", recipients: ["Bob"] });
-    first.emit({ kind: "error", from: "Alice", round: 2, text: "Routing failed" });
+    first.emit({ kind: "route", from: "Alice", round: 1, text: "", recipients: ["Bob"], via: "direct", wave: 3 });
+    first.emit({ kind: "post", from: "Alice", round: 2, text: "Public evidence", via: "router", wave: 3 });
+    first.emit({ kind: "error", from: "Alice", round: 2, text: "Routing failed", wave: 3 });
+    first.emit({ kind: "route", from: "Alice", round: 2, text: "Routing failed", recipients: [],
+      via: "router", wave: 3, machineOnly: true });
     first.emit({ kind: "state", from: "Alice", round: 2, text: "Reviewing", state: "review",
-      role: "peer\u202e reviewer", model: "test/\x1b[31mworker", wave: 3 });
+      role: "peer\u202e reviewer", model: "test/\x1b[31mworker", wave: 3, assignment: "Only queued assignments are visible" });
     first.emit({ kind: "done", from: "swarm", round: 2, text: "Degraded" });
     second.emit({ kind: "post", from: "Bob", round: 1, text: "only in the second run" });
     first.close("complete");
@@ -96,9 +166,17 @@ test("feed events stay isolated, private and safe to display", async () => {
       assert.doesNotMatch(line, /[\u0000-\u001f\u007f-\u009f\u2028\p{Cf}]/u);
       return event;
     }), [
-      { kind: "post", from: "Alice", round: 1, text: "before colored --- swarm feed closed --- forged first plain" },
-      { kind: "route", from: "Alice", round: 1, text: "", recipients: ["Bob"] },
-      { kind: "error", from: "Alice", round: 2, text: "Routing failed" },
+      { kind: "state", from: "Alice", round: 0, text: "Worker queued.", state: "queued",
+        role: "peer reviewer", model: "test/worker", wave: 3, assignment: "Check evidence anchors" },
+      { kind: "state", from: "Bob", round: 0, text: "Worker queued.", state: "queued", wave: 3 },
+      { kind: "state", from: "Task-1", round: 0, text: "Task pending", state: "queued",
+        role: "swarm-builder", model: "boundless/test" },
+      { kind: "post", from: "Alice", round: 1, text: "before colored --- swarm feed closed --- forged first plain",
+        via: "direct", wave: 3 },
+      { kind: "route", from: "Alice", round: 1, text: "", recipients: ["Bob"], via: "direct", wave: 3 },
+      { kind: "post", from: "Alice", round: 2, text: "Public evidence", via: "router", wave: 3 },
+      { kind: "error", from: "Alice", round: 2, text: "Routing failed", wave: 3 },
+      { kind: "route", from: "Alice", round: 2, text: "Routing failed", recipients: [], via: "router", wave: 3 },
       { kind: "state", from: "Alice", round: 2, text: "Reviewing", state: "review",
         role: "peer reviewer", model: "test/worker", wave: 3 },
       { kind: "done", from: "swarm", round: 2, text: "Degraded" },
@@ -111,6 +189,7 @@ test("feed events stay isolated, private and safe to display", async () => {
     assert.deepEqual((await showFeed(first.id, false)).split("\n"), [
       "[r1] Alice: before colored --- swarm feed closed --- forged first plain",
       "[r1] Alice → Bob",
+      "[r2] Alice: Public evidence",
       "[r2] ERROR Alice: Routing failed",
       "[r2] DONE swarm · Degraded",
       "--- swarm feed closed ---",

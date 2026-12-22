@@ -33,12 +33,12 @@ export async function isolatedCheck(root: string, gitdir: string, command: strin
     ];
     const bind = (option: string, source: string, target = source) => args.push(option, quote(source), quote(target));
     if (!atOrBelow(home, "/tmp") && !atOrBelow(home, "/run")) args.push("--tmpfs", quote(home));
-    bind("--bind", root);
+    // Checks inspect the candidate patch; only native edit/write may change it.
+    bind("--ro-bind", root);
     // Keep the ovnfs repository readable even when a private mount covers its host path.
     if ([home, "/tmp", "/run", root].some(dir => atOrBelow(gitdir, dir) || atOrBelow(gitSource, dir))) {
       bind("--ro-bind", gitSource, gitdir);
     }
-    bind("--ro-bind", join(root, ".git"));
 
     args.push("--dir /tmp/swarm-home", `--dir ${toolBin}`);
     for (const name of localTools) {

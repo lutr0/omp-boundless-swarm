@@ -2,15 +2,10 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { isolatedCheck } from "./isolated-check";
+import { nativeRequestGate, nativeTaskModels } from "./native-models";
 import { containsSensitiveText } from "./swarm-safety";
 
 const builder = "swarm-builder";
-const models = [
-  ["deepseek/deepseek-v4.1-flash-1214", "high"],
-  ["moonshotai/kimi-k3.1-pro", "high"],
-  ["qwen/qwen4-35b-a3b", "low"],
-] as const;
-const gateway = "https://api.inference.boundless.network/v1";
 const tools = { read: true, grep: true, glob: true, edit: true, write: true, bash: true, wait: true };
 const itemFields = { agent: true, name: true, task: true, steps: true, solutionSpace: true, isolated: true, wake: true, i: true };
 const batchFields = { context: true, tasks: true, wake: true, i: true };
@@ -45,16 +40,6 @@ function namesBuilder(value: unknown): boolean {
 
 function childBuilder(ctx: ExtensionContext): boolean {
   return ctx.agent.kind === "sub" && ctx.agent.name === builder;
-}
-
-function canonical(model: ExtensionContext["model"], id: string): boolean {
-  return model?.provider === "boundless" && model.id === id && model.api === "openai-completions" &&
-    model.baseUrl.replace(/\/$/, "") === gateway && model.transport !== "pi-native";
-}
-
-function selectors(ctx: ExtensionContext): string[] {
-  const available = ctx.models.list();
-  return models.flatMap(([id, effort]) => available.some(model => canonical(model, id)) ? [`boundless/${id}:${effort}`] : []);
 }
 
 function nativeTool(pi: ExtensionAPI, name: string): boolean {
@@ -399,7 +384,7 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
       }
       const checkout = await verifiedWorkspace(ctx);
       if (!checkout) return blocked(isolation);
-      if (!models.some(([id]) => canonical(ctx.model, id))) return blocked(unavailable);
+      if (nativeRequestGate(ctx, builder, ctx.model?.id) !== "allow") return blocked(unavailable);
       if (containsSensitiveText(input)) return blocked("Do not pass secret references or credentials to a swarm builder tool.");
       const { root, gitdir } = checkout;
       if (event.toolName === "bash") {
@@ -484,7 +469,8 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
     admitted.set(event.toolCallId, pending);
     if (!await workspacePolicy(ctx.cwd)) return blocked(isolation);
     if (!allowed(ctx) || admitted.get(event.toolCallId) !== pending) return blocked(optIn);
-    if (!selectors(ctx).length) return blocked(unavailable);
+    const selection = nativeTaskModels(ctx, builder, unavailable);
+    if ("block" in selection) return selection;
     for (let index = 0; index < items.length; index++) pending.add(index);
     const revised = relativeBuilderTicket(input, ctx.cwd);
     if (revised) return { input: revised };
@@ -498,8 +484,7 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
     if (!pending?.delete(event.itemIndex)) return blocked(optIn);
     if (!await workspacePolicy(ctx.cwd)) return blocked(isolation);
     if (!allowed(ctx) || admitted.get(event.parentToolCallId) !== pending) return blocked(optIn);
-    const model = selectors(ctx);
-    return model.length ? { model } : blocked(unavailable);
+    return nativeTaskModels(ctx, builder, unavailable);
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -515,7 +500,7 @@ export function installBuilders(pi: ExtensionAPI, allowed: (ctx: ExtensionContex
     if (!childBuilder(ctx)) return;
     const payload = record(event.payload);
     // Abort native retry/authorization fallbacks; also erase the payload so a reroute cannot send the ticket.
-    if (!payload || !models.some(([id]) => payload.model === id && canonical(ctx.model, id)) || !await verifiedWorkspace(ctx)) {
+    if (!payload || nativeRequestGate(ctx, builder, payload.model) !== "allow" || !await verifiedWorkspace(ctx)) {
       ctx.abort();
       return {};
     }

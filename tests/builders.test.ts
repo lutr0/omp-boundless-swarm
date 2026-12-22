@@ -1,6 +1,6 @@
-import { expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { constants } from "node:fs";
-import { access, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -24,6 +24,19 @@ const deepseek = {
 const item = { agent: "swarm-builder", isolated: true, task: "Update the assigned fixture.", solutionSpace: "One literal replacement" };
 const refusal = { block: true };
 type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
+
+let agentDir: string;
+let previousAgentDir: string | undefined;
+beforeEach(async () => {
+  previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  agentDir = await mkdtemp(join(tmpdir(), "builders-agent-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+});
+afterEach(async () => {
+  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  await rm(agentDir, { recursive: true, force: true });
+});
 
 function fixture(cwd = ".") {
   settings.clear();
@@ -134,6 +147,36 @@ async function isolatedFixture(tmp: string) {
   await writeFile(join(tmp, "git", "config"), `[core]\n\tbare = false\n[ovnfs]\n\tcheckout = ${name}\n`);
   return isolated;
 }
+
+test("a builder pin requires the exact authenticated model at admission, spawn and request", async () => {
+  const roleDir = join(agentDir, "swarm");
+  await mkdir(roleDir, { mode: 0o700 });
+  const path = join(roleDir, "roles.yml");
+  await writeFile(path, "swarm-builder: { model: qwen }\n", { mode: 0o600 });
+  const f = fixture(await isolatedFixture(agentDir));
+  const qwen = { ...deepseek, id: "qwen/qwen4-35b-a3b" };
+  const configRefusal = { ...refusal, reason: expect.stringContaining("swarm/roles.yml") };
+
+  expect(await f.call(item, { toolCallId: "missing-pin" })).toMatchObject(configRefusal);
+  f.catalog([deepseek, qwen]);
+  expect(await f.call({ tasks: [item, item] })).toBeUndefined();
+  expect(await f.spawn()).toEqual({ model: [`boundless/${qwen.id}:low`] });
+
+  const payload = { model: qwen.id, messages: [{ role: "user", content: "Private build fixture" }] };
+  const child = f.ctx(item.agent, qwen);
+  expect(await f.event("before_provider_request", { payload }, child)).toBeUndefined();
+  expect(await f.event("before_provider_request", { payload: { ...payload, model: deepseek.id } }, f.ctx(item.agent))).toEqual({});
+  expect(await f.event("before_provider_request", { payload }, f.ctx(item.agent, { ...qwen, baseUrl: "https://example.invalid/v1" }))).toEqual({});
+  expect(f.aborts()).toBe(2);
+
+  await writeFile(path, "swarm-builder: { model: invalid-fixture-value }\n");
+  const rejected = await f.spawn({ itemIndex: 1 }) as { block: boolean; reason: string };
+  expect(rejected.block).toBe(true);
+  expect(rejected.reason).toContain("swarm/roles.yml");
+  expect(rejected.reason).not.toContain("invalid-fixture-value");
+  expect(await f.event("before_provider_request", { payload }, child)).toEqual({});
+  expect(f.aborts()).toBe(3);
+});
 
 test("workers refuse unverified workspaces, routed fallback requests and non-native tools", async () => {
   const tmp = await mkdtemp(join(tmpdir(), "builders-guard-"));
@@ -278,22 +321,42 @@ nativeTest("native swarm task confines edits and checks to ovnfs, then applies t
     await writeFile(extension, fixtureExtension);
     for (const [scenario, marker, expected] of [
       ["read-only", "READ_ONLY_REFUSED", "before\n"], ["omitted", "ISOLATION_REFUSED", "before\n"],
-      ["bad-check", "FAILED_TEST_NOT_APPLIED", "before\n"], ["valid", "PATCH_AND_TEST_APPLIED", "checked\n"],
+      ["bad-check", "FAILED_TEST_NOT_APPLIED", "before\n"], ["valid", "PATCH_AND_TEST_APPLIED", "after\n"],
+      ["cycle", "PATCH_CYCLE", "version A\n"],
     ]) {
       const task = "Change and verify this disposable fixture";
-      const prompt = scenario === "read-only" ? `/swarm --read-only ${task}` : `/swarm ${task}`;
+      const prompt = scenario === "read-only" ? `/swarm --read-only ${task}`
+        : scenario === "cycle" ? `/swarm --verify ${task}` : `/swarm ${task}`;
       const omp = Bun.spawn([
         "omp", "--cwd", repo, "--config", config, "--no-session", "--max-time", "12s",
         "--no-judge", "--no-spotlight", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp",
         "--no-extensions", "--approval-mode", "yolo", "-e", extension, "-e", join(import.meta.dir, "../extensions/swarm.ts"),
         "--model", `boundless/${deepseek.id}`, "-p", prompt,
       ], {
-        env: { ...environment, SWARM_FIXTURE_CASE: scenario },
+        env: { ...environment, SWARM_FIXTURE_CASE: scenario,
+          ...(scenario === "cycle" && { OMP_SWARM_VERIFY_JSON: JSON.stringify(["bun", "-e", "process.exit(3)"]) }) },
         stdout: "pipe", stderr: "pipe",
       });
       const [code, stdout, stderr] = await Promise.all([omp.exited, omp.stdout.text(), omp.stderr.text()]);
       if (code !== 0 || !stdout.includes(marker)) throw new Error([stdout, stderr].filter(Boolean).join("\n"));
       expect(await readFile(specimen, "utf8")).toBe(expected);
+      if (scenario === "cycle") {
+        expect(stderr, stdout).toContain("without repair progress");
+        const feeds = join(environment.PI_CODING_AGENT_DIR, "swarm");
+        const records = (await readdir(feeds)).filter(file => file.endsWith(".swarm"));
+        const events = (await Promise.all(records.map(file => readFile(join(feeds, file), "utf8"))))
+          .flatMap(text => text.trim().split("\n").map(line => JSON.parse(line)));
+        expect(events.filter(e => e.text === "Running operator check")).toHaveLength(3);
+        expect(events.some(e => e.kind === "close" && e.state === "failed" && e.text.includes("3 native batches"))).toBe(true);
+      }
+      if (scenario === "valid") {
+        const dir = join(environment.PI_CODING_AGENT_DIR, "swarm");
+        const feeds = (await readdir(dir)).filter(file => file.endsWith(".swarm"));
+        const outcomes = (await Promise.all(feeds.map(file => readFile(join(dir, file), "utf8"))))
+          .flatMap(text => text.trim().split("\n").map(line => JSON.parse(line)))
+          .filter(event => event.role === "swarm-builder" && event.state === "complete");
+        expect(outcomes.map(event => event.text)).toEqual(["Task completed · batch patch applied; verify combined changes"]);
+      }
     }
   } finally {
     await rm(tmp, { force: true, recursive: true });
@@ -332,7 +395,21 @@ export default function (pi) {
         const worker = guarded.tools?.some(tool => tool.function?.name === "edit") &&
           !guarded.tools.some(tool => tool.function?.name === "task");
         let next;
-        if (!worker && !last) {
+        if (scenario === "cycle") {
+          if (last?.isError) throw new Error("Cycle failed: " + JSON.stringify(last.content));
+          if (worker) {
+            const version = JSON.stringify(guarded.messages).includes("Select version B") ? "B" : "A";
+            next = last ? { type: "text", text: "Changed specimen.txt to " + version }
+              : call("write", { path: "specimen.txt", content: "version " + version + "\\n" });
+          } else {
+            const history = JSON.stringify(guarded.messages);
+            const step = history.includes("Repair attempt 2.") ? 2 : history.includes("Repair attempt 1.") ? 1 : 0;
+            next = !last || !history.includes("fixture-cycle-" + step)
+              ? call("task", { context: "Disposable fixture.", tasks: [{ ...workerTask, isolated: true, name: "Cycle" + step,
+                task: "Select version " + (step === 1 ? "B" : "A") + " for specimen.txt" }] }, "cycle-" + step)
+              : { type: "text", text: "PATCH_CYCLE" };
+          }
+        } else if (!worker && !last) {
           next = call("task", { context: "Trusted first-party fixture.", tasks: [{ ...workerTask, isolated: scenario === "omitted" ? undefined : true }] });
         } else if (worker && !last) {
           const ticket = JSON.stringify(guarded.messages.findLast(entry => entry.role === "user"));
@@ -378,7 +455,8 @@ export default function (pi) {
             'printf "%s\\\\n" "temporary contents" > "$temp"',
             'test "$(cat "$temp")" = "temporary contents"',
             'rm -- "$temp"',
-            'printf "%s\\\\n" "checked" > specimen.txt',
+            '! (printf "%s\\\\n" "unchecked replacement" > specimen.txt) 2>/dev/null',
+            'test "$(cat specimen.txt)" = ' + shellQuote(expected),
             'printf "%s %s\\\\n" "isolated check" "passed"',
           ].join(" && "), timeout: 5 });
         } else if (worker && last.toolCallId === "fixture-bash") {
