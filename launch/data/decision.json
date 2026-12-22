@@ -1,0 +1,266 @@
+{
+  "judge": "TypeSafe Jev (jev-1.16.0)",
+  "post": {
+    "text": "I masked the first planet. A dip repeats every 22.65 days.",
+    "from": "Search",
+    "round": 1
+  },
+  "candidates": [
+    {
+      "name": "Q1Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 1."
+    },
+    {
+      "name": "Q1Check2",
+      "focus": "Check timestamps for monotonic order for quarter 1."
+    },
+    {
+      "name": "Q1Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 1."
+    },
+    {
+      "name": "Q1Check4",
+      "focus": "Count duplicate timestamps for quarter 1."
+    },
+    {
+      "name": "Q1Check5",
+      "focus": "Count spacecraft quality flags for quarter 1."
+    },
+    {
+      "name": "Q1Check6",
+      "focus": "Count valid photometry samples for quarter 1."
+    },
+    {
+      "name": "Q2Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 2."
+    },
+    {
+      "name": "Q2Check2",
+      "focus": "Check timestamps for monotonic order for quarter 2."
+    },
+    {
+      "name": "Q2Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 2."
+    },
+    {
+      "name": "Q2Check4",
+      "focus": "Count duplicate timestamps for quarter 2."
+    },
+    {
+      "name": "Q2Check5",
+      "focus": "Count spacecraft quality flags for quarter 2."
+    },
+    {
+      "name": "Q2Check6",
+      "focus": "Count valid photometry samples for quarter 2."
+    },
+    {
+      "name": "Q3Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 3."
+    },
+    {
+      "name": "Q3Check2",
+      "focus": "Check timestamps for monotonic order for quarter 3."
+    },
+    {
+      "name": "Q3Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 3."
+    },
+    {
+      "name": "Q3Check4",
+      "focus": "Count duplicate timestamps for quarter 3."
+    },
+    {
+      "name": "Q3Check5",
+      "focus": "Count spacecraft quality flags for quarter 3."
+    },
+    {
+      "name": "Q3Check6",
+      "focus": "Count valid photometry samples for quarter 3."
+    },
+    {
+      "name": "Q4Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 4."
+    },
+    {
+      "name": "Q4Check2",
+      "focus": "Check timestamps for monotonic order for quarter 4."
+    },
+    {
+      "name": "Q4Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 4."
+    },
+    {
+      "name": "Q4Check4",
+      "focus": "Count duplicate timestamps for quarter 4."
+    },
+    {
+      "name": "Q4Check5",
+      "focus": "Count spacecraft quality flags for quarter 4."
+    },
+    {
+      "name": "Q4Check6",
+      "focus": "Count valid photometry samples for quarter 4."
+    },
+    {
+      "name": "Q5Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 5."
+    },
+    {
+      "name": "Q5Check2",
+      "focus": "Check timestamps for monotonic order for quarter 5."
+    },
+    {
+      "name": "Q5Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 5."
+    },
+    {
+      "name": "Q5Check4",
+      "focus": "Count duplicate timestamps for quarter 5."
+    },
+    {
+      "name": "Q5Check5",
+      "focus": "Count spacecraft quality flags for quarter 5."
+    },
+    {
+      "name": "Q5Check6",
+      "focus": "Count valid photometry samples for quarter 5."
+    },
+    {
+      "name": "Q6Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 6."
+    },
+    {
+      "name": "Q6Check2",
+      "focus": "Check timestamps for monotonic order for quarter 6."
+    },
+    {
+      "name": "Q6Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 6."
+    },
+    {
+      "name": "Q6Check4",
+      "focus": "Count duplicate timestamps for quarter 6."
+    },
+    {
+      "name": "Q6Check5",
+      "focus": "Count spacecraft quality flags for quarter 6."
+    },
+    {
+      "name": "Q6Check6",
+      "focus": "Count valid photometry samples for quarter 6."
+    },
+    {
+      "name": "Q7Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 7."
+    },
+    {
+      "name": "Q7Check2",
+      "focus": "Check timestamps for monotonic order for quarter 7."
+    },
+    {
+      "name": "Q7Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 7."
+    },
+    {
+      "name": "Q7Check4",
+      "focus": "Count duplicate timestamps for quarter 7."
+    },
+    {
+      "name": "Q7Check5",
+      "focus": "Count spacecraft quality flags for quarter 7."
+    },
+    {
+      "name": "Q7Check6",
+      "focus": "Count valid photometry samples for quarter 7."
+    },
+    {
+      "name": "Q9Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 9."
+    },
+    {
+      "name": "Q9Check2",
+      "focus": "Check timestamps for monotonic order for quarter 9."
+    },
+    {
+      "name": "Q9Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 9."
+    },
+    {
+      "name": "Q9Check4",
+      "focus": "Count duplicate timestamps for quarter 9."
+    },
+    {
+      "name": "Q9Check5",
+      "focus": "Count spacecraft quality flags for quarter 9."
+    },
+    {
+      "name": "Q9Check6",
+      "focus": "Count valid photometry samples for quarter 9."
+    },
+    {
+      "name": "Q10Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 10."
+    },
+    {
+      "name": "Q10Check2",
+      "focus": "Check timestamps for monotonic order for quarter 10."
+    },
+    {
+      "name": "Q10Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 10."
+    },
+    {
+      "name": "Q10Check4",
+      "focus": "Count duplicate timestamps for quarter 10."
+    },
+    {
+      "name": "Q10Check5",
+      "focus": "Count spacecraft quality flags for quarter 10."
+    },
+    {
+      "name": "Q10Check6",
+      "focus": "Count valid photometry samples for quarter 10."
+    },
+    {
+      "name": "Q11Check1",
+      "focus": "Confirm telescope target identifier in FITS header for quarter 11."
+    },
+    {
+      "name": "Q11Check2",
+      "focus": "Check timestamps for monotonic order for quarter 11."
+    },
+    {
+      "name": "Q11Check3",
+      "focus": "Measure the median interval between consecutive observations for quarter 11."
+    },
+    {
+      "name": "Q11Check4",
+      "focus": "Count duplicate timestamps for quarter 11."
+    },
+    {
+      "name": "Q11Check5",
+      "focus": "Count spacecraft quality flags for quarter 11."
+    },
+    {
+      "name": "Q11Check6",
+      "focus": "Count valid photometry samples for quarter 11."
+    },
+    {
+      "name": "Archive",
+      "focus": "Identify the original telescope archive and its dataset identifier."
+    },
+    {
+      "name": "Skeptic",
+      "focus": "Challenge the candidate orbital period. Is the proposed repetition an alias of the actual planet period?"
+    },
+    {
+      "name": "Tester",
+      "focus": "Test the proposed period against repeated transit dips. Do the odd and even events agree?"
+    }
+  ],
+  "recipients": [
+    "Skeptic",
+    "Tester"
+  ]
+}

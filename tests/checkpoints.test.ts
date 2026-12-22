@@ -5,6 +5,9 @@ import { join, resolve } from "node:path";
 
 const cases = {
   branch: "only explicit resume reads the newest checkpoint on the current branch",
+  rejectedGoal: "a rejected goal leaves the last saved feed selected",
+  continuation: "command tools remain available during native continuation and close on final end",
+  steering: "reusing a displayed run header in a steered user prompt cannot inherit the original grant",
   history: "malformed or sensitive checkpoint history is not returned",
   duplicate: "a blocked assessment is saved without replacing it on a duplicate save",
   sources: "source IDs from another wave or absent from the ledger cannot be saved",
@@ -65,7 +68,7 @@ const prior = result => {
   return JSON.parse(text.slice(text.indexOf(": ") + 2));
 };
 
-function host(install, branch = [], siblings = []) {
+function host(install, branch = [], siblings = [], continuing = false) {
   const hooks = new Map();
   const commands = new Map();
   const tools = new Map();
@@ -89,13 +92,18 @@ function host(install, branch = [], siblings = []) {
     appendEntry(customType, data) { branch.push(JSON.parse(JSON.stringify({ type: "custom", customType, data }))); },
     async sendUserMessage(content) {
       prompts.push(content);
+      await dispatch("before_agent_start", { reason: "prompt", prompt: content });
+      await dispatch("message_start", { message: { role: "user", content } });
       branch.push({ type: "message", message: { role: "user", content } });
+      if (continuing) await dispatch("agent_end", { willContinue: true });
       try { reads.push(await call(read)); }
       catch (error) { reads.push(error); }
     },
   });
   return {
-    ctx, notices, prompts, reads, call, start: () => dispatch("session_start", {}),
+    ctx, notices, prompts, reads, call, dispatch, start: () => dispatch("session_start", {}),
+    end: () => dispatch("agent_end", { willContinue: false }),
+    work: () => tools.get("swarm_work").execute("index", {}, undefined, undefined, ctx),
     async command(args) {
       await dispatch("input", { source: "interactive", text: "/swarm " + args });
       await commands.get("swarm").handler(args, ctx);
@@ -103,15 +111,48 @@ function host(install, branch = [], siblings = []) {
   };
 }
 
-function wave(branch = [], waveNumber = 1, sources = [["S1", "spec.md:7"]]) {
-  const ticket = { waves: waveNumber, handoff: { sources: new Map(sources) },
+function wave(branch = [], waveNumber = 1, sources = [["S1", "spec.md:7"]], degraded = false) {
+  const ticket = { waves: waveNumber, handoff: { sources: new Map(sources), degraded },
     feed: { id: checkpoint.feedId, emit() {} } };
   return host(pi => installCheckpoints(pi, () => ticket), branch);
 }
 
 const scenarios = {
+  async rejectedGoal() {
+    const branch = [];
+    const session = host(swarm, branch);
+    await session.start();
+    await session.command("compare counts");
+    const before = branch.slice();
+    assert.ok(before.some(item => item.customType === "omp-boundless-swarm.feed"));
+    await session.command("--goal compare again");
+    assert.match(session.notices.at(-1), /requires interactive OMP/);
+    assert.deepEqual(branch, before);
+    assert.equal(session.prompts.length, 1);
+  },
+  async steering() {
+    const session = host(swarm, [], [], true);
+    await session.start();
+    await session.command("compare counts");
+    const prompt = session.prompts[0].replace("compare counts", "edit an unrelated file");
+    session.ctx.isIdle = () => false;
+    await session.dispatch("input", { source: "interactive", text: "/swarm-board list" });
+    await session.work();
+    await session.dispatch("before_agent_start", { reason: "prompt", prompt });
+    await assert.rejects(session.work(), /Use .*swarm/);
+  },
+  async continuation() {
+    const session = host(swarm, [], [], true);
+    await session.start();
+    await session.command("compare counts");
+    assert.match(session.prompts[0], /^Swarm · [a-f0-9]{8}\\ncompare counts$/);
+    const index = await session.work();
+    assert.deepEqual(JSON.parse(index.content[0].text), []);
+    await session.end();
+    await assert.rejects(session.work(), /Use .*swarm/);
+  },
   async branch() {
-    const newest = { ...checkpoint, wave: 2, incumbent: "Current branch assessment." };
+    const newest = { ...checkpoint, wave: 2, incumbent: "Current branch assessment.", degraded: true };
     const sibling = { ...checkpoint, wave: 3, incumbent: "Sibling branch assessment." };
     const branch = [entry(checkpoint), entry(newest), { type: "custom", customType: "unrelated" }];
     const session = host(swarm, branch, [entry(sibling)]);
@@ -128,6 +169,7 @@ const scenarios = {
   },
   async history() {
     for (const data of [null, { ...checkpoint, evidence: [] }, { ...checkpoint, wave: 1.5 },
+      { ...checkpoint, wave: 0 }, { ...checkpoint, verdict: "invented" }, { ...checkpoint, degraded: "false" },
       { ...checkpoint, next: "  " }, { ...checkpoint, evidence: [42] },
       { ...checkpoint, evidence: ["S1: @s:synthetic-fixture"] }]) {
       const session = host(swarm, [entry(checkpoint), entry(data)]);
@@ -138,12 +180,12 @@ const scenarios = {
     }
   },
   async duplicate() {
-    const session = wave();
+    const session = wave([], 1, undefined, true);
     await session.start();
     const result = await session.call({ ...save, verdict: "blocked" });
     assert.match(result.content[0].text, /assessment, not a passed verification/);
     await assert.rejects(session.call({ ...save, verdict: "improved" }), /Complete a new research wave/);
-    assert.deepEqual(lastCheckpoint(session.ctx), { ...checkpoint, verdict: "blocked" });
+    assert.deepEqual(lastCheckpoint(session.ctx), { ...checkpoint, verdict: "blocked", degraded: true });
   },
   async sources() {
     const session = wave([entry(checkpoint)], 2, [["S2", "spec.md:12"]]);

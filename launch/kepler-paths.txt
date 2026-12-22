@@ -1,0 +1,15 @@
+kepler/public/lightcurves/0119/011904151/kplr011904151-2009131105131_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2009166043257_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2009259160929_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2009350155506_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2010009091648_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2010174085026_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2010265121752_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2010355172524_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2011177032512_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2011271113734_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2012004120508_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2012179063303_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2012277125453_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2013011073258_llc.fits
+kepler/public/lightcurves/0119/011904151/kplr011904151-2013131215648_llc.fits

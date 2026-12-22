@@ -1,0 +1,79 @@
+{
+  "evidence": {
+    "scope": "public",
+    "question": "Find a second transit in Kepler-10.",
+    "sources": [
+      {
+        "id": "S1",
+        "anchor": "https://archive.stsci.edu/missions-and-data/kepler",
+        "excerpt": "The Kepler spacecraft measured brightness variations of about 200,000 stars. MAST hosts Kepler light curves. Kepler-10: KIC 11904151."
+      },
+      {
+        "id": "S2",
+        "anchor": "https://arxiv.org/abs/astro-ph/0206099",
+        "excerpt": "Kovács, Zucker & Mazeh (2002): a box-fitting algorithm to analyze stellar photometric time series in the search for periodic transits by extrasolar planets."
+      },
+      {
+        "id": "S3",
+        "anchor": "https://docs.astropy.org/en/stable/timeseries/bls.html",
+        "excerpt": "However, if the period grid is too coarse, the correct period might be missed."
+      }
+    ]
+  },
+  "members": [
+    {
+      "name": "Scout",
+      "model": "glm",
+      "focus": "Where do we get the observations?",
+      "sourceIds": [
+        "S1"
+      ]
+    },
+    {
+      "name": "Method",
+      "model": "deepseek",
+      "focus": "How should we search?",
+      "sourceIds": [
+        "S2"
+      ]
+    },
+    {
+      "name": "Grid",
+      "model": "kimi",
+      "focus": "What could fail?",
+      "sourceIds": [
+        "S3"
+      ]
+    }
+  ],
+  "transcript": {
+    "Scout": {
+      "model": "glm",
+      "line": "MAST is your archive—it holds Kepler's light curves."
+    },
+    "Method": {
+      "model": "deepseek",
+      "line": "Use box-fitting to find repeating dips in starlight."
+    },
+    "Grid": {
+      "model": "kimi",
+      "line": "Coarse period grids can miss the true transit period."
+    },
+    "Skeptic": {
+      "model": "kimi",
+      "line": "Do odd and even dips match in depth?"
+    },
+    "Tester": {
+      "model": "qwen",
+      "line": "One dip is deep, the other is basically flat."
+    },
+    "Search": {
+      "model": "deepseek",
+      "line": "Test 45.29 days; yes, twice is plausible."
+    },
+    "Challenge": {
+      "model": "kimi",
+      "line": "Test 45.29 days against predicted dips in later data."
+    }
+  }
+}

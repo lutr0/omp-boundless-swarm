@@ -55,7 +55,7 @@ test.serial("defaults to Jev and applies trusted model and threshold overrides t
     expect(await custom.route(post, candidates, signal)).toEqual({ recipients: ["A", "B"] });
     expect(await defaults.route(post, candidates, signal)).toEqual({ recipients: ["B"] });
     expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual([
-      "jev-preview", "jev-preview-v2", "jev-preview",
+      "jev-1.16.0", "jev-preview-v2", "jev-1.16.0",
     ]);
     expect(getApiKeyForProvider).toHaveBeenCalledTimes(2);
     expect(getApiKeyForProvider).toHaveBeenCalledWith("typesafe", undefined, expect.objectContaining({

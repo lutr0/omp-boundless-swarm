@@ -3,17 +3,9 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { hasKey, lookupKey, waitOrAbort } from "./swarm-auth";
 import { WorkerFailure, type Member, type Worker } from "./swarm-engine";
 import { sensitiveText } from "./swarm-safety";
+import { canonical, gateway, modelIds } from "./boundless-models";
 
-const gateway = "https://api.inference.boundless.network/v1";
 const completionsUrl = `${gateway}/chat/completions`;
-const modelIds: Readonly<Record<string, string>> = {
-  deepseek: "deepseek/deepseek-v4.1-flash-1214",
-  kimi: "moonshotai/kimi-k3.1-pro",
-  ergo: "amazon/ergo",
-  glm: "z-ai/glm-5.3-flash",
-  qwen: "qwen/qwen4-35b-a3b",
-  abliterated: "boundless/deepseek-v4.1-flash-1214-abliterated",
-};
 const startupMs = 10_000;
 
 type AgentTurn = Parameters<Parameters<NonNullable<ExtensionContext["startAgent"]>>[1]>[0];
@@ -28,7 +20,7 @@ export function resolveWorker(ctx: ExtensionContext, alias = "deepseek"): Model 
   const id = modelIds[alias];
   const model = ctx.models.list().find(candidate => candidate.provider === "boundless" && candidate.id === id);
   if (!model) throw new Error(`Authenticated Boundless model unavailable: ${id}`);
-  if (model.baseUrl.replace(/\/$/, "") !== gateway || model.api !== "openai-completions" || model.transport === "pi-native") {
+  if (!canonical(model, id)) {
     throw new Error(`Swarm model must use the canonical Boundless chat endpoint: ${id}`);
   }
   return model;
@@ -71,9 +63,33 @@ export async function completeBoundless(
   return reply;
 }
 
-export async function openWorker(ctx: ExtensionContext, member: Member, key: string, signal: AbortSignal): Promise<Worker> {
+const address = /^@(?:parent:\s*|(?:[a-z][a-z0-9]{0,31}[:,]?|\*:)\s+)/i;
+const apology = /^(?:(?:i(?:['’]m| am) )?sorry|i apologize|unfortunately)[,.!]\s*(?:but\s+)?/i;
+const denial = /^i (?:(?:can(?:not|['’]t)|am unable to|won['’]t|(?:must )?(?:decline|refuse) to) (?:help(?: you)?|assist(?: you)?|comply|answer|review|complete|perform|fulfill|respond|do|provide (?:a review|assistance))|(?:must )?(?:decline|refuse))(?=$|[\s.,!?:;])/i;
+const requestTarget = /^(?: (?:with|to|on))? (?:(?:this|that)(?: (?:request|task|review|question))?|(?:the|your) (?:request|task|review|question))(?=$|[\s.,!?:;])/i;
+const policyReason = /\b(?:(?:violat(?:e|es|ing)|against|prohibited by|due to) (?:[\w'’-]+ ){0,5}(?:polic(?:y|ies)|guidelines|safety rules|legal restrictions)|(?:polic(?:y|ies)|guidelines|rules) (?:prohibits?|prevents?|forbids?) (?:this|that|it|me)|(?:i(?: am|['’]m)|it (?:is|would be)) not (?:allowed|permitted)|for (?:safety|legal|ethical|privacy) reasons)\b/i;
+
+type Refusal = "blanket" | "policy";
+
+function refusalKind(text: string): Refusal | undefined {
+  const body = text.replace(address, "").replace(apology, "").replace(/^i['’]m /i, "I am ");
+  const start = denial.exec(body);
+  if (!start) return;
+  const rest = body.slice(start[0].length);
+  const target = requestTarget.exec(rest);
+  const reason = rest.slice(target?.[0].length ?? 0).trim();
+  // Only an unqualified opt-out is eligible. Extra text may be evidence,
+  // a substantive objection, a limitation, or a reason not to reassign.
+  if (/^[.!]?$/.test(reason)) return "blanket";
+  const explanation = reason.replace(/^[.!]\s+/, "");
+  if (policyReason.test(explanation.split(/[.!?;\n]/, 1)[0])) return "policy";
+}
+
+export async function openWorker(
+  ctx: ExtensionContext, member: Member, key: string, signal: AbortSignal, onReassign?: (model: string) => void,
+): Promise<Worker> {
   if (signal.aborted) throw new Error("Swarm worker startup cancelled.");
-  const model = resolveWorker(ctx, member.model);
+  let model = resolveWorker(ctx, member.model);
   if (!hasKey(key)) throw new Error("No Boundless credential is available in OMP.");
   if (!ctx.startAgent) throw new Error("This OMP host does not support Agent Hub workers.");
 
@@ -94,7 +110,7 @@ export async function openWorker(ctx: ExtensionContext, member: Member, key: str
     const registered = ctx.startAgent({
       name: member.name,
       agent: "swarm",
-      description: "Isolated Boundless swarm worker",
+      description: member.role ? `Boundless swarm · ${member.role}` : "Isolated Boundless swarm worker",
       task: "Process screened swarm packets",
       model: `boundless/${model.id}`,
     }, async hub => {
@@ -131,42 +147,64 @@ export async function openWorker(ctx: ExtensionContext, member: Member, key: str
       try {
         const user: UserMessage = { role: "user", content: prompt, timestamp: Date.now() };
         turn.append(user);
-        let reply;
-        try {
-          reply = await completeBoundless(model, { messages: [user] }, key, request);
-        } catch {
+        // Both attempts use only the same recipient-scoped prompt, never the Hub transcript.
+        const context: Context = { messages: [user] };
+        for (;;) {
+          let reply;
+          try {
+            reply = await completeBoundless(model, context, key, request);
+          } catch {
+            if (request.aborted) throw new Error("Swarm worker turn cancelled.");
+            throw new WorkerFailure(`Boundless inference failed. (${model.id})`);
+          }
           if (request.aborted) throw new Error("Swarm worker turn cancelled.");
-          throw new WorkerFailure(`Boundless inference failed. (${model.id})`);
-        }
-        const unexpectedTool = "Boundless returned an unexpected tool call.";
-        let error: string | undefined;
-        let text = "";
-        if (reply.stopReason === "error" || reply.stopReason === "aborted") error = "Boundless inference failed.";
-        else if (reply.stopReason === "length") error = "Boundless returned an incomplete response (output limit reached).";
-        else if (reply.stopReason === "toolUse") error = unexpectedTool;
-        else {
-          for (const block of reply.content) {
-            if (block.type === "toolCall") {
-              error = unexpectedTool;
-              break;
+          const unexpectedTool = "Boundless returned an unexpected tool call.";
+          let error: string | undefined;
+          let refusal: Refusal | undefined;
+          let text = "";
+          if (reply.stopReason === "error" || reply.stopReason === "aborted" || reply.errorMessage || reply.errorClassificationMessage) {
+            error = "Boundless inference failed.";
+          } else if (reply.stopReason === "length") error = "Boundless returned an incomplete response (output limit reached).";
+          else if (reply.stopReason === "toolUse") error = unexpectedTool;
+          else {
+            for (const block of reply.content) {
+              if (block.type === "toolCall") {
+                error = unexpectedTool;
+                break;
+              }
+              if (block.type === "text") text += text ? `\n${block.text}` : block.text;
             }
-            if (block.type === "text") text += text ? `\n${block.text}` : block.text;
+            if (!error) {
+              text = text.trim();
+              if (!text) error = "Boundless returned no text.";
+              else if (sensitiveText(text)) error = "Boundless response blocked: it contained a secret reference or credential-shaped text.";
+              else {
+                refusal = refusalKind(text);
+                if (refusal) error = refusal === "policy"
+                  ? "Boundless declined the review on safety or policy grounds."
+                  : "Boundless returned a blanket refusal.";
+              }
+            }
           }
-          if (!error) {
-            text = text.trim();
-            if (!text) error = "Boundless returned no text.";
-            else if (sensitiveText(text)) error = "Boundless response blocked: it contained a secret reference or credential-shaped text.";
+          // Record both models' billed usage without leaking raw reasoning or rejected content.
+          turn.append({
+            role: "assistant", api: model.api, provider: model.provider, model: model.id,
+            stopReason: reply.stopReason, timestamp: reply.timestamp, usage: reply.usage,
+            content: error ? [] : [{ type: "text", text }],
+            ...(error ? { errorMessage: error } : {}),
+          });
+          if (!error) return text;
+          if (refusal === "blanket" && reply.stopReason === "stop" && onReassign && model.id !== modelIds.abliterated) {
+            if (request.aborted) throw new Error("Swarm worker turn cancelled.");
+            const alternate = ctx.models.list().find(candidate => canonical(candidate, modelIds.abliterated));
+            if (alternate) {
+              model = alternate;
+              onReassign("abliterated");
+              continue;
+            }
           }
+          throw new WorkerFailure(`${error} (${model.id})`);
         }
-        // The Hub needs billed usage and screened text, not raw reasoning, tool calls, or provider diagnostics.
-        turn.append({
-          role: "assistant", api: model.api, provider: model.provider, model: model.id,
-          stopReason: reply.stopReason, timestamp: reply.timestamp, usage: reply.usage,
-          content: error ? [] : [{ type: "text", text }],
-          ...(error ? { errorMessage: error } : {}),
-        });
-        if (error) throw new WorkerFailure(`${error} (${model.id})`);
-        return text;
       } finally {
         busy = false;
       }

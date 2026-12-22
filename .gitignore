@@ -1,0 +1,11 @@
+/outputs/
+/Boundless-Swarm*.mp4
+/Boundless-Swarm*.tar.gz
+/tests/.swarm-*/
+node_modules/
+__pycache__/
+.venv/
+.env
+.env.*
+*.log
+*.swarm

@@ -1,17 +1,12 @@
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { nativeRequestGate, nativeTaskModels } from "./native-models";
 import { containsSensitiveText, sensitiveText } from "./swarm-safety";
 
 type Role = "swarm-web" | "swarm-project";
-const models = [
-  ["deepseek/deepseek-v4.1-flash-1214", "high"],
-  ["moonshotai/kimi-k3.1-pro", "high"],
-  ["qwen/qwen4-35b-a3b", "low"],
-] as const;
-const gateway = "https://api.inference.boundless.network/v1";
 const extraProviderTools = ["functions", "function_call", "mcp_servers", "plugins", "web_search_options", "models"];
-const optIn = "Native swarm scouts require an active main-session /swarm --research request and a direct task call.";
+const optIn = "Native swarm scouts require an active main-session swarm request and a direct task call.";
 const unavailable = "No authenticated open model is available at the canonical Boundless endpoint for native swarm scouts.";
 const controls = /[\x00-\x1f\x7f-\x9f]/;
 const nonPublicSuffix = /\.(?:alt|arpa|corp|example|home|internal|intra|intranet|invalid|lan|local|localdomain|localhost|onion|private|test)$/;
@@ -54,16 +49,6 @@ function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function canonical(model: ExtensionContext["model"], id: string): boolean {
-  return model?.provider === "boundless" && model.id === id && model.api === "openai-completions" &&
-    model.baseUrl.replace(/\/$/, "") === gateway && model.transport !== "pi-native";
-}
-
-function selectors(ctx: ExtensionContext): string[] {
-  const available = ctx.models.list();
-  return models.flatMap(([id, effort]) => available.some(model => canonical(model, id)) ? [`boundless/${id}:${effort}`] : []);
-}
-
 function publicQuery(value: unknown): boolean {
   if (typeof value !== "string" || !value.trim() || controls.test(value)) return false;
   for (const [url] of value.matchAll(/\b[a-z][\w+.-]*:\/\/[^\s"'<>]+/gi)) if (!isPublicUrl(url)) return false;
@@ -104,7 +89,7 @@ function blocked(reason: string): { block: true; reason: string } {
 
 export function installScouts(pi: ExtensionAPI, allowed: (ctx: ExtensionContext) => boolean): void {
   // Only the resolved items of an admitted task call may spawn. In particular,
-  // an eval workpool cannot bypass the same-role and per-batch limits.
+  // an eval workpool cannot bypass scope separation or reuse a batch item.
   const admitted = new Map<string, { role: Role; remaining: Set<number> }>();
   pi.on("session_switch", () => admitted.clear());
   pi.on("session_clear", () => admitted.clear());
@@ -137,12 +122,13 @@ export function installScouts(pi: ExtensionAPI, allowed: (ctx: ExtensionContext)
     if (!role) return;
     if (ctx.agent.kind !== "main" || event.parentToolCallId !== undefined || !allowed(ctx)) return blocked(optIn);
     if (containsSensitiveText(input)) return blocked("Remove secret references and credentials from the scout brief.");
-    if (items.length > 8 || items.some(item => record(item)?.agent !== role)) return blocked("Use a single scout role per task batch, with at most eight scouts.");
+    if (items.some(item => record(item)?.agent !== role)) return blocked("Use a single scout role per task batch.");
     if (items.some(item => {
       const entry = record(item);
       return entry?.isolated || (Array.isArray(entry?.tools) && entry.tools.length > 0);
     })) return blocked("Native swarm scouts cannot use isolated copies or additional tools.");
-    if (!selectors(ctx).length) return blocked(unavailable);
+    const selection = nativeTaskModels(ctx, role, unavailable);
+    if ("block" in selection) return selection;
     admitted.set(event.toolCallId, { role, remaining: new Set(items.keys()) });
   });
 
@@ -153,9 +139,7 @@ export function installScouts(pi: ExtensionAPI, allowed: (ctx: ExtensionContext)
     const admission = admitted.get(event.parentToolCallId);
     if (admission?.role !== role || !admission.remaining.delete(event.itemIndex)) return blocked(optIn);
     if (!admission.remaining.size) admitted.delete(event.parentToolCallId);
-    const model = selectors(ctx);
-    if (!model.length) return blocked(unavailable);
-    return { model };
+    return nativeTaskModels(ctx, role, unavailable);
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -171,7 +155,11 @@ export function installScouts(pi: ExtensionAPI, allowed: (ctx: ExtensionContext)
     if (!role) return;
     const payload = record(event.payload);
     // Core may try a fallback after routing; do not forward scout content to it.
-    if (!payload || !models.some(([id]) => payload.model === id && canonical(ctx.model, id))) return {};
+    const gate = nativeRequestGate(ctx, role, payload?.model);
+    if (!payload || gate !== "allow") {
+      if (gate === "abort") ctx.abort();
+      return {};
+    }
     const permitsWireTool = (tool: unknown) => {
       const entry = record(tool);
       return entry?.type === "function" && permits(role, record(entry.function)?.name);

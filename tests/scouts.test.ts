@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -18,10 +18,24 @@ const qwen = { ...deepseek, id: "qwen/qwen4-35b-a3b" };
 const blocked = { block: true };
 type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
 
+let agentDir: string;
+let previousAgentDir: string | undefined;
+beforeEach(async () => {
+  previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  agentDir = await mkdtemp(join(tmpdir(), "scouts-agent-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+});
+afterEach(async () => {
+  if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  await rm(agentDir, { recursive: true, force: true });
+});
+
 function setup() {
   let allowed = false;
   let available = [qwen, deepseek, kimi];
   let active = ["read", "web_search", "mcp__fixture__read", "bash"];
+  let aborts = 0;
   const handlers = new Map<string, Handler>();
   installScouts({
     on: (event: string, fn: Handler) => handlers.set(event, fn),
@@ -29,10 +43,14 @@ function setup() {
     setActiveTools: async (names: string[]) => { active = names; },
   } as unknown as ExtensionAPI, () => allowed);
   function ctx(name?: string, cwd = ".", model = deepseek): ExtensionContext {
-    return { cwd, model, agent: { kind: name ? "sub" : "main", name: name ?? "main" }, models: { list: () => available } } as unknown as ExtensionContext;
+    return {
+      cwd, model, agent: { kind: name ? "sub" : "main", name: name ?? "main" },
+      models: { list: () => available }, abort: () => { aborts++; },
+    } as unknown as ExtensionContext;
   }
   return {
     active: () => active,
+    aborts: () => aborts,
     authorize: (value: boolean) => { allowed = value; },
     catalog: (value: typeof available) => { available = value; },
     ctx,
@@ -87,15 +105,14 @@ test("only matching same-role batch items can launch, with exact authenticated B
   hooks.authorize(true);
   expect(hooks.call("task", { tasks: [{ agent: web }, { agent: project }] })).toMatchObject(blocked);
   expect(hooks.call("task", { tasks: [{ agent: web }, { agent: "reviewer" }] })).toMatchObject(blocked);
-  expect(hooks.call("task", { tasks: Array.from({ length: 9 }, () => ({ agent: web })) })).toMatchObject(blocked);
   expect(hooks.call("task", { agent: project, tools: ["custom_read"] })).toMatchObject(blocked);
-  expect(hooks.call("task", { tasks: Array.from({ length: 8 }, () => ({ agent: web })) })).toBeUndefined();
-  expect(hooks.spawn(project, 7)).toMatchObject(blocked);
-  expect(hooks.spawn(web, 8)).toMatchObject(blocked);
-  expect(hooks.spawn(web, 7)).toEqual({ model: [
+  expect(hooks.call("task", { tasks: Array.from({ length: 64 }, () => ({ agent: web })) })).toBeUndefined();
+  expect(hooks.spawn(project, 63)).toMatchObject(blocked);
+  expect(hooks.spawn(web, 64)).toMatchObject(blocked);
+  expect(hooks.spawn(web, 63)).toEqual({ model: [
     `boundless/${deepseek.id}:high`, `boundless/${kimi.id}:high`, `boundless/${qwen.id}:low`,
   ] });
-  expect(hooks.spawn(web, 7)).toMatchObject(blocked);
+  expect(hooks.spawn(web, 63)).toMatchObject(blocked);
 
   hooks.catalog([
     { ...deepseek, id: `${deepseek.id}-unlisted` },
@@ -107,6 +124,29 @@ test("only matching same-role batch items can launch, with exact authenticated B
   hooks.catalog([qwen]);
   expect(hooks.call("task", { agent: project })).toBeUndefined();
   expect(hooks.spawn(project)).toEqual({ model: [`boundless/${qwen.id}:low`] });
+});
+
+test("each scout pin requires its exact authenticated model and aborts alternate routes", async () => {
+  const roleDir = join(agentDir, "swarm");
+  await mkdir(roleDir, { mode: 0o700 });
+  await writeFile(join(roleDir, "roles.yml"), "swarm-web: { model: qwen }\nswarm-project: { model: kimi }\n", { mode: 0o600 });
+  for (const [role, pin, effort] of [[web, qwen, "low"], [project, kimi, "high"]] as const) {
+    const hooks = setup();
+    hooks.authorize(true);
+    hooks.catalog([deepseek]);
+    expect(hooks.call("task", { agent: role })).toMatchObject({ ...blocked, reason: expect.stringContaining("swarm/roles.yml") });
+    hooks.catalog([deepseek, qwen, kimi]);
+    expect(hooks.call("task", { agent: role })).toBeUndefined();
+    expect(hooks.spawn(role)).toEqual({ model: [`boundless/${pin.id}:${effort}`] });
+
+    const payload = { model: pin.id, messages: [{ role: "user", content: "Screened evidence question." }] };
+    const child = hooks.ctx(role, ".", pin);
+    const alternate = { ...payload, model: deepseek.id };
+    expect(hooks.request(payload, child)).toBeUndefined();
+    expect(hooks.request(alternate, child)).toEqual({});
+    expect(hooks.request(alternate, hooks.ctx(role))).toEqual({});
+    expect(hooks.aborts()).toBe(2);
+  }
 });
 
 test("public targets reject alternate literal IPs, internal names, and non-anonymous URLs", () => {
@@ -171,6 +211,150 @@ test("native request tools are role scoped; a fallback cannot forward the scout'
     model: payload.model, messages: payload.messages, tools: [read, search], tool_choice: payload.tool_choice,
   });
   expect(hooks.request(payload, hooks.ctx(project, ".", { ...deepseek, provider: "other" }))).toEqual({});
+  expect(hooks.aborts()).toBe(0);
   await hooks.start(projectCtx);
   expect(hooks.active()).toEqual(["read"]);
 });
+
+const nativeTest = process.env.SWARM_NATIVE_SMOKE === "1" ? test : test.skip;
+nativeTest("native asynchronous project scout fanout completes every worker without regressing feed state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scouts-native-"));
+  const repo = join(dir, "repo");
+  const agents = join(repo, ".omp/agents");
+  const scouts = Array.from({ length: 8 }, (_, i) => ({
+    name: `Scout${i + 1}`, path: `specimen-${i + 1}.txt`, evidence: `Fixture observation [${i + 1}].`,
+  }));
+  const completion = "All eight project observations verified.";
+  const scheduled = Promise.withResolvers<void>();
+  const inspected = Promise.withResolvers<void>();
+  let launched = false;
+  let attemptedStop = false;
+  let indexed = false;
+  let waits = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const { model, messages } = await request.json() as {
+        model: string; messages: { role: string; content?: unknown; tool_call_id?: string }[];
+      };
+      const respond = (delta: { content?: string; tool_calls?: unknown[] }) => {
+        const chunk = { id: "chatcmpl-scout-fixture", object: "chat.completion.chunk", created: 1, model,
+          choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }] };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+      };
+      const call = (id: string, name: string, args: object) => respond({ tool_calls: [{
+        index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) },
+      }] });
+      if (model === deepseek.id) {
+        // A blocking task could not return its scheduling receipt while the scouts are held here.
+        await scheduled.promise;
+        const assignment = JSON.stringify(messages.findLast(message => message.role === "user")?.content ?? "");
+        const scout = scouts.find(({ path }) => assignment.includes(path));
+        if (!scout) throw new Error(`Missing scout assignment: ${assignment}`);
+        if (scouts.indexOf(scout) >= 4) await inspected.promise;
+        const result = messages.findLast(message => message.role === "tool");
+        if (!result) return call(`fixture_read_${scout.name}`, "read", { path: scout.path });
+        if (!JSON.stringify(result.content)?.includes(scout.evidence)) throw new Error(`Native read failed for ${scout.name}`);
+        return respond({ content: scout.evidence });
+      }
+      if (model !== "parent") throw new Error(`Unexpected model: ${model}`);
+      if (!launched) {
+        launched = true;
+        return call("fixture_batch", "task", {
+          i: "Checking project observations", context: "Only the assigned disposable first-party fixture files are in scope.",
+          tasks: scouts.map(({ name, path }) => ({
+            name, agent: project, task: `Read ${path} and report its observation.`, solutionSpace: "One local file read",
+          })),
+        });
+      }
+      if (!messages.some(message => message.role === "tool" && message.tool_call_id === "fixture_batch")) {
+        throw new Error("Parent did not receive the native scheduling receipt");
+      }
+      if (!attemptedStop) {
+        attemptedStop = true;
+        // The first completions must wake the same command with the second
+        // group still owned, not open an unrelated follow-up session.
+        scheduled.resolve();
+        return respond({ content: "Dispatch complete." });
+      }
+      if (!indexed) {
+        const work = messages.find(message => message.role === "tool" && message.tool_call_id === "fixture_work");
+        if (!work) return call("fixture_work", "swarm_work", {});
+        const index = JSON.stringify(work.content);
+        indexed = index.includes("active") && scouts.every(scout => index.includes(scout.name) && !index.includes(scout.path));
+        inspected.resolve();
+        if (!indexed) return respond({ content: `Unexpected native assignment index: ${index}` });
+      }
+      const transcript = JSON.stringify(messages);
+      if (scouts.every(({ evidence }) => transcript.includes(evidence))) return respond({ content: completion });
+      if (++waits > scouts.length * 2) throw new Error("Native wait did not deliver every scout observation");
+      return call(`fixture_wait_${waits}`, "wait", { i: "Joining project scouts" });
+    },
+  });
+  try {
+    await mkdir(agents, { recursive: true });
+    const adapter = join(dir, "transport.ts");
+    const endpoint = `${server.url}v1/chat/completions`;
+    const provider = (baseUrl: string, id: string) => ({
+      type: "litellm", baseUrl, api: deepseek.api, apiKey: "fixture-key",
+      models: [{ id, name: id, reasoning: false, contextWindow: 128000, maxTokens: 4096 }],
+    });
+    await Promise.all([
+      copyFile(join(import.meta.dir, "../agents/swarm-project.md"), join(agents, "swarm-project.md")),
+      ...scouts.map(({ path, evidence }) => writeFile(join(repo, path), `${evidence}\n`)),
+      writeFile(join(dir, "models.yml"), JSON.stringify({ providers: {
+        fixture: provider(`${server.url}v1`, "parent"), boundless: provider(deepseek.baseUrl, deepseek.id),
+      } })),
+      writeFile(join(dir, "config.yml"), JSON.stringify({
+        modelRoles: { default: "fixture/parent" }, tools: { approvalMode: "yolo" },
+        async: { enabled: true }, task: { batch: true, maxConcurrency: 4, completionProbe: false },
+        memory: { backend: "off" }, autolearn: { enabled: false },
+      })),
+      writeFile(adapter, `export default function transport() {
+        const native = globalThis.fetch;
+        globalThis.fetch = Object.assign((url, init) => {
+          const target = String(url?.url ?? url);
+          if (target === ${JSON.stringify(`${deepseek.baseUrl}/chat/completions`)} || target === ${JSON.stringify(endpoint)}) {
+            return native(${JSON.stringify(endpoint)}, init);
+          }
+          throw new Error("Unexpected external fixture request");
+        }, native);
+      }`),
+    ]);
+
+    const child = Bun.spawn([
+      "omp", "--no-session", "--no-title", "--no-context-files", "--no-skills", "--no-rules", "--no-extensions",
+      "-e", adapter, "-e", join(import.meta.dir, "../extensions/swarm.ts"), "--no-prewalk", "--no-lsp", "--no-judge", "--no-spotlight",
+      "--model", "fixture/parent", "--wait-async", "-p", "/swarm --read-only Check the eight disposable project files",
+    ], {
+      cwd: repo, stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(12_000),
+      env: { HOME: dir, PATH: process.env.PATH, PI_CODING_AGENT_DIR: dir, OMP_LOCAL_AUTH: "1" },
+    });
+    const [exit, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+    const diagnostic = `${stdout}\n${stderr}`;
+    expect(exit, diagnostic).toBe(0);
+    expect(stdout, diagnostic).toContain(completion);
+    expect(indexed).toBe(true);
+
+    const feedDir = join(dir, ".omp/agent/swarm");
+    const feeds = (await readdir(feedDir)).filter(file => file.endsWith(".swarm"));
+    expect(feeds).toHaveLength(1);
+    const events = (await Bun.file(join(feedDir, feeds[0])).text()).trim().split("\n")
+      .map(line => JSON.parse(line) as { kind: string; from: string; role?: string; state?: string });
+    const states = events.filter(event => event.kind === "state" && event.role === project);
+    expect(new Set(states.map(event => event.from.toLowerCase()))).toEqual(new Set(scouts.map(scout => scout.name.toLowerCase())));
+    for (const { name } of scouts) {
+      const trail = states.filter(event => event.from.toLowerCase() === name.toLowerCase()).map(event => event.state);
+      expect(trail, name).toContain("running");
+      expect(trail.slice(trail.indexOf("running")), name).not.toContain("queued");
+      expect(trail.at(-1), name).toBe("complete");
+    }
+    expect(events.filter(event => event.kind === "error" || event.state === "failed" || event.state === "cancelled")).toEqual([]);
+    expect(events.filter(event => event.kind === "close").map(event => event.state)).toEqual(["complete"]);
+  } finally {
+    scheduled.resolve();
+    inspected.resolve();
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 16_000);

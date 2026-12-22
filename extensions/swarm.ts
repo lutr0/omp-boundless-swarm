@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import { Type, type TSchema } from "@sinclair/typebox";
 import { runSwarm, validatePlan } from "./lib/swarm-engine";
-import { createFeed, openBoard, showFeed, type Feed } from "./lib/swarm-feed";
+import { createFeed, liveBoards, openBoard, resolveRunId, showFeed, type Feed } from "./lib/swarm-feed";
 import { createDecision } from "./lib/decision";
 import { delivered, explicitPrint, fromBridge, installKeyword, type Activation } from "./lib/activation";
 import { Activity, installActivity } from "./lib/activity";
@@ -13,25 +17,31 @@ import { boundlessKey, openWorker, resolveWorker } from "./lib/swarm-worker";
 import { Investigation } from "./lib/research";
 import { followThrough, instructions, parseRequest, usage, type Request } from "./lib/request";
 import { installScouts } from "./lib/scouts";
+import { describeRoles, discussionRoles, initializeRoles, loadRoles } from "./lib/roles";
 
 const STATUS = "swarm";
 const FEED_ENTRY = "omp-boundless-swarm.feed";
 const FEED_USAGE = "/swarm-feed [id] [--split | --board]";
 const MAIN_ONLY = "The Boundless swarm is only available to the main agent.";
 const OPT_IN = "Use /swarm <goal> to explicitly request a Boundless swarm.";
-const ABLITERATED_OPT_IN = "The abliterated model requires explicit operator opt-in: use /swarm --abliterated <goal>.";
 const BLOCKED = "This swarm has a blocked checkpoint; no further dispatches are allowed.";
 
 type Ticket = {
   sessionId: string;
   activation: Activation;
   request: Request;
+  roles: ReturnType<typeof loadRoles>;
   investigation: Investigation;
   handoff: Handoff;
   feed?: Feed;
   activity?: Activity;
   waves: number;
+  observations: Set<bigint>;
+  freshWaves: number;
+  degraded?: boolean;
   reviewed: number;
+  remindedWave?: number;
+  preflightFailed?: boolean;
   failed: boolean;
   lifetime: AbortController;
   deadline: number;
@@ -39,12 +49,18 @@ type Ticket = {
   argv?: string[];
   repairs: number;
   repairProgress: boolean;
+  attemptedChanges?: Set<bigint>;
   verified: boolean;
+  prompted?: boolean;
   delivered?: boolean;
+  continuing?: boolean;
+  returned?: boolean;
 };
 
 type TaskOutcome = {
   isolated?: boolean;
+  patchPath?: string;
+  nestedPatches?: { relativePath: string; patch: string }[];
   aborted?: boolean;
   exitCode: number;
   output?: string;
@@ -59,9 +75,42 @@ function dispatchRefusal(ticket: Ticket | undefined): string | undefined {
   if (ticket.handoff.current?.verdict === "blocked") return BLOCKED;
 }
 
-function appliedTaskPatch(details: unknown, content: readonly { type: string; text?: string }[]): boolean {
-  const results = (details as { results?: TaskOutcome[] } | undefined)?.results;
-  if (!results?.some(result => result.isolated && !result.aborted && result.exitCode === 0 && !result.error)) return false;
+function needsCheckpoint({ request, handoff, waves }: Ticket): boolean {
+  return request.persistent && waves > 0 && handoff.current?.wave !== waves;
+}
+
+function missingWork(ticket: Ticket): string | undefined {
+  const { request, waves } = ticket;
+  if (needsCheckpoint(ticket)) return `missing checkpoint for wave ${waves}`;
+  if (ticket.preflightFailed) return "review setup failed before dispatch";
+  if (waves || ticket.activation.kind !== "command") return;
+  const required = request.agents ?? request.roles?.length;
+  if (required !== undefined) return `the requested opening wave of ${required} reviewers never ran`;
+  if (request.research) return "no source-backed review wave ran";
+  if (!ticket.activity?.completedBatches) return "no review wave or native swarm batch completed";
+}
+
+function waveRefusal(ticket: Ticket, members: unknown): string | undefined {
+  if (ticket.waves >= ticket.request.waves) return "The operator's review wave limit has been reached.";
+  if (ticket.request.resume && !ticket.handoff.readPrevious) {
+    return 'Read the previous comparison with swarm_checkpoint action {op:"read"} before starting a resumed review.';
+  }
+  if (needsCheckpoint(ticket)) return `Save wave ${ticket.waves} with swarm_checkpoint before starting another wave.`;
+  const count = Array.isArray(members) ? members.length : 0;
+  const { agents, roles } = ticket.request;
+  if (ticket.waves === 0 && agents !== undefined && count !== agents) {
+    return `The operator selected --agents=${agents}. Supply exactly ${agents} members in the first wave.`;
+  }
+  if (roles && count !== roles.length) {
+    return `The operator selected ${roles.length} roles. Supply exactly that many members in order.`;
+  }
+}
+
+function appliedTaskPatch(details: unknown, content: readonly { type: string; text?: string }[]): details is { results: TaskOutcome[] } {
+  if (!details || typeof details !== "object" || !("results" in details) || !Array.isArray(details.results)) return false;
+  // The native task tool supplies SingleResult records independently of worker text.
+  const results: TaskOutcome[] = details.results;
+  if (!results.some(result => result.isolated && !result.aborted && result.exitCode === 0 && !result.error)) return false;
   // OMP 19.8.6 reports integration in the native merge summary, not in
   // hasRootChanges. Worker text is inlined, so a worker can quote that tag.
   const tag = "<merge-summary>";
@@ -70,6 +119,54 @@ function appliedTaskPatch(details: unknown, content: readonly { type: string; te
       result.handedOffJobs?.some(job => job.label.includes(tag)))) return false;
   return content.some(part => part.type === "text" &&
     /<merge-summary>\s*(?:Applied patches: yes|Merged branch: \S+)[ \t]*(?:\r?\n|<\/merge-summary>)/.test(part.text ?? ""));
+}
+
+// Hash only OMP's applied patch artifacts, not the ticket, worker output,
+// checkout or volatile artifact names. Git's index line gives the resulting
+// blob, so A→B and C→B on the same path count as the same attempted change.
+function patchFingerprint(patch: string, root: string): bigint {
+  let hash = Bun.hash.xxHash64(root);
+  let indexed = false;
+  for (const match of patch.matchAll(/^(diff --git .+|index [a-f0-9]+\.\.([a-f0-9]+(?: \d+)?)|(?:old|new|deleted file|new file) mode \d+)$/gm)) {
+    indexed ||= !!match[2];
+    hash = Bun.hash.xxHash64(match[2] ?? match[1], hash);
+  }
+  return indexed ? hash : Bun.hash.xxHash64(patch, hash);
+}
+
+type FileChange = { path?: string; resolvedPath?: string; op?: string; newText?: string; sourcePath?: string };
+
+// Use the native result, not the spelling of the tool request. A write can
+// be formatted on save; edits may omit their snapshots on large changes.
+async function fileFingerprint(cwd: string, file: FileChange): Promise<bigint | undefined> {
+  const path = file.resolvedPath ?? file.path;
+  if (!path || /^[a-z][a-z0-9+.-]*:\/\//i.test(path)) return;
+  const target = resolve(cwd, path);
+  const hash = createHash("sha256").update(target).update("\0");
+  if (file.sourcePath) hash.update(resolve(cwd, file.sourcePath)).update("\0");
+  if (file.op === "delete") hash.update("deleted");
+  else {
+    hash.update("content\0");
+    if (file.newText !== undefined) hash.update(file.newText);
+    else {
+      const fd = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (!(await fd.stat()).isFile()) return;
+        for await (const chunk of fd.createReadStream({ autoClose: false })) hash.update(chunk);
+      } finally {
+        await fd.close();
+      }
+    }
+  }
+  return hash.digest().readBigUInt64LE();
+}
+
+// Strict function-call adapters require every object key. Null is absence,
+// not a packet, assigned role, round limit or leading research hypothesis.
+const optional = <T extends TSchema>(schema: T) => Type.Optional(Type.Union([schema, Type.Null()]));
+function omitNulls<T extends object>(value: T): { [K in keyof T]: Exclude<T[K], null> } {
+  for (const key in value) if (value[key] === null) delete value[key];
+  return value as { [K in keyof T]: Exclude<T[K], null> };
 }
 
 const sourceId = Type.String({ pattern: "^S[1-9][0-9]{0,7}$" });
@@ -81,16 +178,17 @@ const research = Type.Object({
     anchor: Type.String({ minLength: 1, description: "Public primary URL or approved relative project path:line." }),
     excerpt: Type.String({ minLength: 1, description: "One screened primary excerpt, not worker prose." }),
   }, { additionalProperties: false }), { minItems: 1, description: "Only new evidence; never reassign an existing source ID." }),
-  challenge: Type.Optional(Type.String({ minLength: 1, description: "OMIT on first wave in each scope. Only for a subsequent persistent wave in that scope, supply a new objection and decisive check." })),
+  challenge: optional(Type.String({ description: "Omit or null on the first wave per scope. Later: new objection and decisive check." })),
 }, { additionalProperties: false });
 
 
 function lastFeed(ctx: ExtensionContext): string | undefined {
   const sessionId = ctx.sessionManager.getSessionId();
-  const entries = ctx.sessionManager.getEntries();
+  const entries = ctx.sessionManager.getBranch();
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    if (entry?.type !== "custom" || entry.customType !== FEED_ENTRY) continue;
+    if (entry.type === "reset_boundary") break;
+    if (entry.type !== "custom" || entry.customType !== FEED_ENTRY) continue;
     const data = entry.data as { sessionId?: unknown; feedId?: unknown } | undefined;
     if (data?.sessionId === sessionId && typeof data.feedId === "string") return data.feedId;
   }
@@ -111,6 +209,7 @@ export default function swarm(pi: ExtensionAPI): void {
   let consent: Ticket | undefined;
   let active: AbortController | undefined;
   let directCommand: string | undefined;
+  let directRoleInit = false;
 
   function currentConsent(ctx: ExtensionContext) {
     const ticket = consent;
@@ -123,19 +222,47 @@ export default function swarm(pi: ExtensionAPI): void {
     if (ticket.timer) ctx.clearTimer(ticket.timer);
     ticket.lifetime.abort();
     active?.abort();
-    ticket.activity?.stop(cancelled);
-    const failed = ticket.failed || ticket.handoff.current?.verdict === "blocked" || (ticket.request.verify && !ticket.verified) ||
-      ticket.activity?.pending || ticket.activity?.failed;
-    ticket.feed?.close(cancelled ? "cancelled" : failed ? "failed" : "complete");
+    // A fatal dispatch error ends the run and its deadline. Do not leave
+    // already launched scouts running after supervision stops.
+    ticket.activity?.stop(cancelled || ticket.failed);
+    if (ticket.feed) {
+      const batches = ticket.activity?.completedBatches ?? 0;
+      const verdict = ticket.handoff.current?.verdict;
+      const gaps = [
+        missingWork(ticket), ticket.degraded && "partial review",
+        ticket.activity?.pending && "outstanding native work", ticket.activity?.failed && "failed or unconfirmed native work",
+        (verdict === "blocked" || verdict === "inconclusive") && `assessment ${verdict}`,
+      ].filter(Boolean);
+      const failed = ticket.failed || gaps.length > 0 || (ticket.request.verify && !ticket.verified);
+      const state = cancelled ? "cancelled" : failed ? "failed" : "complete";
+      ticket.feed.close(state, [
+        `Swarm ${state}`, `${ticket.waves} review wave${ticket.waves === 1 ? "" : "s"} started`,
+        `${batches} native batch${batches === 1 ? "" : "es"} settled`,
+        !ticket.request.verify ? "no operator check requested" : ticket.verified ? "operator check passed" : "operator check not passed",
+        ...gaps,
+      ].join(" · "));
+    }
     if (ctx.hasUI) ctx.ui.setStatus(STATUS, undefined);
   }
 
   function begin(ctx: ExtensionContext, activation: Activation, request: Request, argv?: string[], handoff: Handoff = {}) {
     if (consent || active) return false;
+    let roles: ReturnType<typeof loadRoles>;
+    try {
+      roles = loadRoles();
+      // Validate known role pins before starting a goal, a board, or editing
+      // workers. One interior seat is enough to check the default middle role.
+      const sampleCount = request.roles?.length ?? Math.min(request.agents ?? 2, 3);
+      const selected = discussionRoles(ctx, roles, sampleCount, request.research, request.roles);
+      for (const profile of selected) if (profile.model) resolveWorker(ctx, profile.model);
+    } catch (error) {
+      void reportCommand(ctx, error instanceof Error ? error.message : "Could not configure Swarm roles.", "error");
+      return false;
+    }
     const duration = request.minutes ? request.minutes * 60_000 : Infinity;
     const ticket: Ticket = {
-      sessionId: ctx.sessionManager.getSessionId(), activation, request, argv, handoff,
-      investigation: new Investigation(), waves: 0, reviewed: 0, failed: false,
+      sessionId: ctx.sessionManager.getSessionId(), activation, request, argv, handoff, roles,
+      investigation: new Investigation(), waves: 0, observations: new Set(), freshWaves: 0, reviewed: 0, failed: false,
       deadline: Date.now() + duration, lifetime: new AbortController(), repairs: 0, repairProgress: false, verified: false,
     };
     consent = ticket;
@@ -151,12 +278,12 @@ export default function swarm(pi: ExtensionAPI): void {
 
   function feedFor(ctx: ExtensionContext, ticket: Ticket) {
     if (ticket.feed) return ticket.feed;
-    const feed = ticket.feed = createFeed();
+    const feed = ticket.feed = createFeed(ticket.request.research ? "research" : "adaptive");
     pi.appendEntry(FEED_ENTRY, { sessionId: ticket.sessionId, feedId: feed.id });
     const { request } = ticket;
     feed.emit({ kind: "state", from: "Swarm", round: 0, state: "running",
-      text: [ticket.activation.kind, request.research ? "research" : "review", request.readOnly || ticket.activation.kind === "ratchet" ? "read only" : "automatic team", request.minutes && `${request.minutes} min`].filter(Boolean).join(" · ") });
-    if (ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm · ${feed.id.slice(0, 8)}`);
+      text: [ticket.activation.kind, request.research ? "research" : "adaptive", request.readOnly || ticket.activation.kind === "ratchet" ? "read only" : "automatic team", request.minutes && `${request.minutes} min`].filter(Boolean).join(" · ") });
+    if (ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm · ${feed.id.slice(0, 8)} · /swarm-board`);
     if (request.board || (process.env.OMP_SWARM_BOARD === "auto" && process.env.TERN_PANE)) {
       void openBoard(feed.id).catch(error => {
         if (consent === ticket) void reportCommand(ctx, `Board unavailable: ${error.message}. Use /swarm-feed ${feed.id}`, "error");
@@ -165,34 +292,56 @@ export default function swarm(pi: ExtensionAPI): void {
     return feed;
   }
 
-  // Queued and steered user turns run this hook too, including when their
-  // text matches the old keyword. Revoke before considering a fresh opt-in.
+  // A native stop-hook continuation also starts a prompt, but emits a custom
+  // message. Only a new user message supersedes a delivered request.
   pi.on("before_agent_start", (event, ctx) => {
-    if (event.reason === "prompt" && consent?.activation.kind === "keyword") finish(ctx, consent, true);
+    if (event.reason !== "prompt" || !consent) return;
+    if (consent.activation.kind === "command" && consent.sessionId === ctx.sessionManager.getSessionId()) {
+      // The compact header is visible, not an authorization token. Only the
+      // first prompt submitted by this command can inherit the dispatch.
+      if (!event.prompt.startsWith(consent.activation.text)) return;
+      if (consent.prompted) return finish(ctx, consent, true);
+      consent.prompted = true;
+      return { message: {
+        customType: "swarm-notice", attribution: "user" as const, display: false,
+        content: instructions(consent.request, pi.getActiveTools()),
+      } };
+    }
   });
   installKeyword(pi, begin);
   installScouts(pi, ctx => {
     const ticket = currentConsent(ctx);
-    return !!ticket && !dispatchRefusal(ticket) && ticket.request.research && !active && ticket.waves < ticket.request.waves;
+    return !!ticket && !dispatchRefusal(ticket) && ticket.activation.kind !== "ratchet";
   });
   installBuilders(pi, ctx => {
     const ticket = currentConsent(ctx);
     return !!ticket && !dispatchRefusal(ticket) && ticket.activation.kind !== "ratchet" && !ticket.request.readOnly &&
-      ctx.sessionModes?.getState().plan.status !== "active" && !active;
+      ctx.sessionModes?.getState().plan.status !== "active";
   });
   installCheckpoints(pi, ctx => {
     const ticket = currentConsent(ctx);
     return ctx.agent.kind === "main" && ticket?.request.persistent && !ticket.failed && !active ? ticket : undefined;
   });
-  installActivity(pi, ctx => ctx.agent.kind === "main" ? consent?.activity : undefined);
+  installActivity(pi, ctx => ctx.agent.kind === "main" && consent?.sessionId === ctx.sessionManager.getSessionId()
+    ? consent?.activity : undefined, appliedTaskPatch);
 
   pi.on("message_start", (event, ctx) => {
     const ticket = consent;
-    if (ticket?.activation.kind !== "command" || ticket.delivered || event.message.role !== "user" ||
+    if (!ticket || ticket.activation.kind === "ratchet" || event.message.role !== "user" ||
         ctx.sessionManager.getSessionId() !== ticket.sessionId) return;
+    if (ticket.delivered) return finish(ctx, ticket, true);
     const first = typeof event.message.content === "string" ? event.message.content : event.message.content[0];
     const text = typeof first === "string" ? first : first?.type === "text" ? first.text : undefined;
-    if (text?.startsWith(ticket.activation.text)) ticket.delivered = true;
+    ticket.delivered = ticket.activation.kind === "keyword" ? text === ticket.activation.text : !!text?.startsWith(ticket.activation.text);
+  });
+
+  // OMP returns control to a slash command during an async scheduling pause.
+  // Only the host knows whether delivery will resume the same consented turn.
+  pi.on("agent_end", (event, ctx) => {
+    const ticket = consent;
+    if (ticket?.activation.kind !== "command" || ctx.agent.kind !== "main" || ticket.sessionId !== ctx.sessionManager.getSessionId()) return;
+    ticket.continuing = event.willContinue === true;
+    if (ticket.returned && !ticket.continuing) finish(ctx, ticket, currentConsent(ctx) !== ticket);
   });
 
   pi.on("session_stop", async (event, ctx) => {
@@ -205,20 +354,48 @@ export default function swarm(pi: ExtensionAPI): void {
     const interrupted = event.signal.aborted || last?.role !== "assistant" || last.stopReason !== "stop";
     const { request } = ticket;
     ticket.activity?.refresh();
-    if (interrupted || ticket.failed || active || ctx.hasPendingMessages() || ticket.activity?.pending || hasDriver(ctx)) {
+    if (interrupted || ticket.failed || active || ctx.hasPendingMessages() || hasDriver(ctx)) {
       if (ticket.activation.kind !== "command" || interrupted) finish(ctx, ticket, interrupted);
       return;
     }
-    // Only one reconsideration per completed wave. OMP goal/loop, queued
-    // human input, aborts and unjoined workers always take precedence.
-    if (request.persistent && !request.goalMode && ticket.handoff.current?.verdict !== "blocked" &&
-        ticket.waves > ticket.reviewed && ticket.waves < request.waves) {
-      ticket.reviewed = ticket.waves;
-      ticket.feed?.emit({ kind: "state", state: "review", from: "Swarm", round: 0, wave: ticket.waves, text: "Testing the strongest objection" });
-      return {
-        continue: true,
-        additionalContext: `Persistent swarm quality check. Respect stop requests and limits. ${followThrough(request.waves - ticket.waves)} If verified, finish without repeating the report.`,
-      };
+    // session_stop runs only once native async deliveries are idle. Anything
+    // still missing now is unconfirmed, not a reason to poll the model.
+    if (ticket.activity?.pending) {
+      finish(ctx, ticket);
+      return;
+    }
+    const progress = ticket.freshWaves + (ticket.activity?.completedBatches ?? 0);
+    // Give the coordinator one opportunity to persist each comparison, even
+    // at the wave limit. Never invent a comparison or start a retry loop.
+    if (needsCheckpoint(ticket) && ticket.remindedWave !== ticket.waves && !request.goalMode) {
+      ticket.remindedWave = ticket.waves;
+      ticket.reviewed = progress;
+      return { continue: true, additionalContext: `Persistent swarm quality check. Save wave ${ticket.waves} with swarm_checkpoint before proceeding. Cite only evidence assigned in that wave. If a comparison is impossible, report the blocker. ${followThrough(request.waves - ticket.waves)}` };
+    }
+    const missing = missingWork(ticket);
+    if (missing) {
+      const message = `Swarm incomplete: ${missing}.`;
+      if (request.research || request.agents || request.roles) feedFor(ctx, ticket);
+      ticket.feed?.emit({ kind: "error", from: "Swarm", round: 0, text: message });
+      await reportCommand(ctx, message, "error");
+      finish(ctx, ticket);
+      return;
+    }
+    // Only new evidence or settled native work earns another quality pass.
+    if (!ticket.repairs && ticket.activation.kind !== "ratchet" && !request.goalMode && ticket.handoff.current?.verdict !== "blocked" &&
+        progress > ticket.reviewed && ticket.waves < request.waves) {
+      ticket.reviewed = progress;
+      ticket.feed?.emit({ kind: "state", state: "review", from: "Swarm", round: 0, wave: ticket.waves, text: "Checking remaining work and the strongest objection" });
+      const objective = request.persistent
+        ? `Persistent swarm quality check. ${followThrough(request.waves - ticket.waves)}`
+        : [
+          "Swarm completion check. Compare the actual deliverables against the full request. Pursue every remaining useful independent check in parallel, including evidence that could overturn the answer.",
+          "If work remains, recruit the needed specialists now. Use separate public and project scout batches for missing evidence. Carry verified findings into fresh swarm waves; do not rerun the same plan.",
+          request.readOnly || ctx.sessionModes?.getState().plan.status === "active"
+            ? "Stay read-only. Do not dispatch builders."
+            : "For requested implementation, dispatch isolated swarm-builder tasks for remaining changes. Inspect applied patches, test the integrated result and independently check it. Do not edit for a question.",
+        ].join(" ");
+      return { continue: true, additionalContext: `${objective} Respect the original scope, stop requests and operator limits. If verified or genuinely blocked, finish without repeating the report.` };
     }
     if (ticket.argv && !ticket.verified) {
       const feed = feedFor(ctx, ticket);
@@ -227,7 +404,9 @@ export default function swarm(pi: ExtensionAPI): void {
       const result = await verify(pi, ctx.cwd, ticket.argv, signal, ticket.deadline - Date.now());
       if (signal.aborted || currentConsent(ctx) !== ticket) return;
       ticket.verified = result.passed;
-      const canRepair = result.repair && !request.readOnly && ctx.sessionModes?.getState().plan.status !== "active" &&
+      // A check is not permission to turn a review into implementation.
+      const canRepair = result.repair && (ticket.repairProgress || ticket.repairs > 0) &&
+        !request.readOnly && ctx.sessionModes?.getState().plan.status !== "active" &&
         !dispatchRefusal(ticket) && !ctx.hasPendingMessages();
       const stalled = canRepair && ticket.repairs > 0 && !ticket.repairProgress;
       const message = stalled
@@ -237,20 +416,46 @@ export default function swarm(pi: ExtensionAPI): void {
       if (canRepair && !stalled) {
         ticket.repairProgress = false;
         ticket.repairs++;
-        return { continue: true, additionalContext: `${message} Repair attempt ${ticket.repairs}. Inspect the changed behavior and fix the cause within scope. Do not alter the check. Stop on a real blocker.` };
+        return { continue: true, additionalContext: `${message} Repair attempt ${ticket.repairs}. Only if the original request authorizes implementation, inspect and repair the changed behavior within scope. Otherwise report the failure. Do not alter the check. Stop on a real blocker.` };
       }
       await reportCommand(ctx, message, result.passed ? "info" : "error");
     }
     finish(ctx, ticket);
   });
 
-  pi.on("tool_result", (event, ctx) => {
+  pi.on("tool_result", async (event, ctx) => {
     const { toolName } = event;
     if (event.isError || ctx.agent.kind !== "main" || (toolName !== "edit" && toolName !== "write" && toolName !== "task")) return;
     const ticket = currentConsent(ctx);
-    if (!ticket?.repairs || ticket.repairProgress || !pi.getAllTools().some(tool => tool.name === toolName && tool.sourceInfo.source === "builtin")) return;
-    if (toolName === "task" && !appliedTaskPatch(event.details, event.content)) return;
-    ticket.repairProgress = true;
+    if (!ticket?.argv || ticket.request.readOnly || !pi.getAllTools().some(tool => tool.name === toolName && tool.sourceInfo.source === "builtin")) return;
+    const changes = ticket.attemptedChanges ??= new Set();
+    const record = (fingerprint: bigint) => {
+      if (changes.has(fingerprint)) return;
+      changes.add(fingerprint);
+      ticket.repairProgress = true;
+    };
+    if (toolName !== "task") {
+      const details = event.details as (FileChange & { perFileResults?: FileChange[] }) | undefined;
+      if (!details) return;
+      for (const file of details.perFileResults ?? [details]) {
+        // A missing or unreadable result cannot prove repair progress.
+        const fingerprint = await fileFingerprint(ctx.cwd, file).catch(() => undefined);
+        if (fingerprint !== undefined) record(fingerprint);
+      }
+      return;
+    }
+    if (!appliedTaskPatch(event.details, event.content)) return;
+    for (const result of event.details.results) {
+      if (!result.isolated || result.aborted || result.error || result.exitCode !== 0) continue;
+      if (result.patchPath) {
+        // Missing artifacts cannot prove progress; the gate still runs.
+        const patch = await Bun.file(result.patchPath).text().catch(() => undefined);
+        if (patch) record(patchFingerprint(patch, "."));
+      }
+      for (const nested of result.nestedPatches ?? []) {
+        if (nested.patch) record(patchFingerprint(nested.patch, nested.relativePath));
+      }
+    }
   });
 
   pi.on("tool_call", (event, ctx) => {
@@ -261,14 +466,21 @@ export default function swarm(pi: ExtensionAPI): void {
       const reason = dispatchRefusal(ticket);
       if (!ticket || reason) return { block: true, reason: reason ?? OPT_IN };
       const activity = ticket.activity ??= new Activity(ctx, feedFor(ctx, ticket));
-      if (!activity.admit(event.toolCallId)) return { block: true, reason: "Duplicate swarm dispatch." };
+      const refusal = activity.admit(event.toolCallId, items, typeof event.input.context === "string" ? event.input.context : undefined);
+      if (refusal) return { block: true, reason: refusal };
+      return;
+    }
+    if (event.toolName === "swarm_work") {
+      if (ctx.agent.kind !== "main" || event.parentToolCallId !== undefined || !currentConsent(ctx)) return { block: true, reason: OPT_IN };
       return;
     }
     if (event.toolName !== "swarm") return;
     if (ctx.agent.kind !== "main") return { block: true, reason: MAIN_ONLY };
     const ticket = currentConsent(ctx);
     const reason = dispatchRefusal(ticket);
-    if (!ticket || reason || ticket.waves >= ticket.request.waves) return { block: true, reason: reason ?? OPT_IN };
+    if (!ticket || reason) return { block: true, reason: reason ?? OPT_IN };
+    const refusal = waveRefusal(ticket, event.input.members);
+    if (refusal) return { block: true, reason: refusal };
   });
 
   function reset(ctx: ExtensionContext) {
@@ -280,19 +492,33 @@ export default function swarm(pi: ExtensionAPI): void {
   pi.on("session_clear", (_event, ctx) => reset(ctx));
   pi.on("session_shutdown", (_event, ctx) => reset(ctx));
   pi.on("input", (event, ctx) => {
+    directRoleInit = event.source !== "extension" && ctx.agent.kind === "main" && ctx.isIdle() &&
+      event.text.trim() === "/swarm-roles init";
     directCommand = event.source !== "extension" && ctx.agent.kind === "main" && ctx.isIdle()
       ? /^\/swarm\s+([\s\S]+)$/.exec(event.text.trim())?.[1] : undefined;
     if (event.source !== "extension" && consent && (ctx.isIdle() || consent.activation.kind === "keyword") &&
-        !/^\/swarm-feed(?:\s|$)/.test(event.text.trimStart())) reset(ctx);
+        !/^\/swarm-(?:feed|board)(?:\s|$)|^\/swarm-roles$/.test(event.text.trim())) reset(ctx);
   });
 
   // Register only in main sessions rather than changing any child's tool list.
   pi.on("session_start", (_event, session) => {
     if (session.agent.kind !== "main") return;
     pi.registerTool({
+      name: "swarm_work", label: "Swarm work index", loadMode: "essential", deferrable: false,
+      description: "Parent only. List active and incomplete native scout and builder batches for this swarm. No task bodies or outputs. Use after compaction or before reassigning work, not to poll. Settled is not independently verified.",
+      parameters: Type.Object({ includeSettled: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+      async execute(_id, { includeSettled }, signal, _update, ctx) {
+        signal?.throwIfAborted();
+        const ticket = currentConsent(ctx);
+        if (!ticket || ctx.agent.kind !== "main") throw new Error(OPT_IN);
+        const batches = ticket.activity?.work(!includeSettled) ?? [];
+        return { content: [{ type: "text", text: JSON.stringify(batches) }], details: {} };
+      },
+    });
+    pi.registerTool({
       name: "swarm",
       label: "Boundless swarm",
-      description: `Only for an active swarm keyword or ${usage}. Dispatch tool-free Boundless reviewers. Automatically dispatch separate native task swarm-builder with isolated:true for requested implementation unless read-only. Research requires research.sources and member.sourceIds instead of packets; the last member independently challenges. Screen evidence; posts and focuses can reach the configured decision provider unless open or project-only. Returns advisory conclusions, sources and feed ID.`,
+      description: "Run a wave of tool-free Boundless reviewers for an active Swarm. Pair handoffs for cross-review. Research: assign sourceIds instead of packets; last member challenges independently. Omit unused keys or use null. For edits dispatch separate isolated swarm-builder tasks.",
       loadMode: "essential",
       deferrable: false,
       parameters: Type.Object({
@@ -300,17 +526,22 @@ export default function swarm(pi: ExtensionAPI): void {
         members: Type.Array(Type.Object({
           name: Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$" }),
           focus: Type.String({ minLength: 1, description: "This member's independent assignment." }),
-          packet: Type.Optional(Type.String({ description: "Screened evidence for this member only." })),
-          sourceIds: Type.Optional(Type.Array(sourceId, { minItems: 1, description: "Research only: cite same-scope source IDs assigned to this worker." })),
-          model: Type.Optional(Type.Union([
+          handoff: optional(Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$", description: "Peer to challenge the opening finding. Requires multiple rounds." })),
+          role: optional(Type.String({ pattern: "^[a-z][a-z0-9_-]*$", description: "Discussion profile, e.g. tester or critic. Omit with --roles." })),
+          packet: optional(Type.String({ description: "Screened evidence for this member only. Omit or null for research." })),
+          sourceIds: optional(Type.Array(sourceId, { minItems: 1, description: "Research only: same-scope source IDs assigned to this worker." })),
+          model: optional(Type.Union([
             Type.Literal("deepseek"), Type.Literal("kimi"), Type.Literal("ergo"),
             Type.Literal("glm"), Type.Literal("qwen"), Type.Literal("abliterated"),
-          ], { description: "Exact Boundless alias; defaults to deepseek. Use abliterated only when the operator passed --abliterated and this member needs it." })),
-        }, { additionalProperties: false }), { minItems: 2, maxItems: 8 }),
-        rounds: Type.Optional(Type.Integer({ minimum: 1, description: "Defaults to 3. Stops earlier when no one has new messages." })),
-        research: Type.Optional(research),
+          ], { description: "Pin an exact Boundless model, or leave automatic to allow reassignment after a refusal." })),
+        }, { additionalProperties: false }), {
+          minItems: 2,
+          description: "Enumerate every tool-free reviewer in one call. Match --agents on the first wave and any pinned --roles on every wave. Otherwise size the roster to the useful parallel work.",
+        }),
+        rounds: optional(Type.Integer({ minimum: 1, description: "Omit to continue until no one has new messages." })),
+        research: optional(research),
       }, { additionalProperties: false }),
-      async execute(_toolCallId, plan, signal, onUpdate, ctx) {
+      async execute(_toolCallId, input, signal, onUpdate, ctx) {
         if (ctx.agent.kind !== "main") throw new Error(MAIN_ONLY);
         if (active) throw new Error("A swarm is already running in this OMP session.");
         const ticket = currentConsent(ctx);
@@ -318,20 +549,31 @@ export default function swarm(pi: ExtensionAPI): void {
         if (!ticket || reason) throw new Error(reason ?? OPT_IN);
         const { request } = ticket;
         const limit = request.waves;
-        if (ticket.waves >= limit) throw new Error(OPT_IN);
         signal?.throwIfAborted();
-        assertSafe(plan);
+        const refusal = waveRefusal(ticket, input?.members);
+        if (refusal) throw new Error(refusal);
+        assertSafe(input);
+        const plan = {
+          goal: input.goal, rounds: input.rounds ?? undefined,
+          members: input.members.map(member => omitNulls(member)),
+          research: input.research ? omitNulls(input.research) : undefined,
+        };
+        if (plan.research) {
+          // Older strict adapters fill absent text fields with whitespace.
+          if (!plan.research.challenge?.trim()) delete plan.research.challenge;
+          for (const member of plan.members) if (!member.packet?.trim()) delete member.packet;
+        }
         validatePlan(plan);
-        if (request.research !== !!plan.research || (!request.research && plan.members.some(member => member.sourceIds))) {
-          throw new Error(request.research ? "Provide research and member sourceIds for this request." : "Research requires /swarm --research.");
-        }
-        if (!request.abliterated && plan.members.some(member => member.model === "abliterated")) {
-          throw new Error(ABLITERATED_OPT_IN);
-        }
+        if (request.research && !plan.research) throw new Error("Provide research and member sourceIds for this request.");
+        if (!plan.research && plan.members.some(member => member.sourceIds)) throw new Error("Provide research sources when assigning sourceIds.");
+        if (plan.research && ticket.activation.kind === "ratchet") throw new Error("Use only screened train-side reviews in ratchet.");
+        const chosen = plan.members.some(member => member.role !== undefined);
+        if (chosen && request.roles) throw new Error("The operator pinned --roles. Omit member.role.");
+        const roster = chosen ? plan.members.map(member => member.role) : request.roles;
+        const profiles = discussionRoles(ctx, ticket.roles, plan.members.length, !!plan.research, roster);
         if (!ctx.startAgent) throw new Error("This OMP session does not support Agent Hub jobs.");
-        const prepared = plan.research && ticket.investigation.prepare(plan, plan.research);
-        const directedOnly = request.open || plan.research?.scope === "project";
-        const wave = ++ticket.waves;
+        const directedOnly = request.open || plan.research?.scope === "project" || plan.rounds === 1;
+        const wave = ticket.waves + 1;
         const controller = new AbortController();
         active = controller;
         const runSignal = AbortSignal.any([controller.signal, ticket.lifetime.signal, ...(signal ? [signal] : [])]);
@@ -341,52 +583,86 @@ export default function swarm(pi: ExtensionAPI): void {
           feed = feedFor(ctx, ticket);
           const { id: feedId, emit: record } = feed;
           const emit: Feed["emit"] = event => record({ ...event, wave });
-          const notice = `Swarm feed: ${feedId}\nRead: /swarm-feed ${feedId}\nTern board: /swarm-feed ${feedId} --board`;
+          const notice = `Swarm feed: ${feedId}\nTern: /swarm-board ${feedId.slice(0, 8)}`;
           const progress = Number.isFinite(limit) ? `${wave}/${limit}` : `${wave}`;
-          if (ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm · wave ${progress} · ${plan.members.length} reviewers`);
+          if (ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm ${feedId.slice(0, 8)} · wave ${progress} · ${plan.members.length} reviewers`);
           onUpdate?.({ content: [{ type: "text", text: notice }], details: { feedId } });
 
           runSignal.throwIfAborted();
-          for (const member of plan.members) resolveWorker(ctx, member.model);
+          const pins = profiles.map((profile, index) => profile.model ?? plan.members[index].model ??
+            (request.abliterated ? "abliterated" : undefined));
+          for (const model of new Set(pins)) resolveWorker(ctx, model);
           const workerKey = await boundlessKey(ctx, runSignal);
           const decision = await createDecision(ctx, directedOnly, runSignal);
           runSignal.throwIfAborted();
+
+          // Setup can be corrected without spending a wave, consuming the
+          // source IDs/challenge, or cancelling unrelated native work.
+          const prepared = plan.research && ticket.investigation.prepare(plan, plan.research);
+          const discussion = prepared?.plan ?? plan;
+          const pinned = new Set<string>();
+          const members = discussion.members.map((member, index) => {
+            const { role, instructions } = profiles[index];
+            if (pins[index]) pinned.add(member.name);
+            return { ...member, role, instructions, model: pins[index] ?? "deepseek" };
+          });
+          ticket.preflightFailed = false;
+          ticket.waves = wave;
           emit({ kind: "state", state: "running", from: "Swarm", round: 0, text: `Wave ${progress} · ${decision.label}` });
           if (prepared) emit({
             kind: "post", round: 0, from: `Wave ${wave}`,
             text: `${plan.research!.scope} · ${prepared.fresh} new excerpts · ${prepared.total} in scope · ${plan.research!.challenge ?? plan.research!.question}`,
           });
           engineStarted = true;
-          const summary = await runSwarm(prepared?.plan ?? plan, {
-            open: member => openWorker(ctx, member, workerKey, runSignal),
+          const before = ticket.observations.size;
+          const gaps = new Set<string>();
+          const summary = await runSwarm({ ...discussion, members }, {
+            open: member => openWorker(ctx, member, workerKey, runSignal, pinned.has(member.name) ? undefined : model => {
+              member.model = model;
+              emit({ kind: "state", from: member.name, round: 0, role: member.role, model, state: "running",
+                text: `Reassigned after refusal · ${model}` });
+            }),
             directedOnly: decision.directedOnly,
             route: decision.route,
-            emit, state: emit,
+            emit(event) {
+              // Compare substance, not wave numbers, reviewer names or order.
+              // Retain fingerprints rather than a second copy of long answers.
+              if (!prepared && event.kind === "post") ticket.observations.add(Bun.hash.xxHash64(event.text));
+              if (event.kind === "error") gaps.add(event.from);
+              emit(event);
+            },
+            state: emit,
           }, runSignal);
           runSignal.throwIfAborted();
-          if (request.persistent && plan.research) {
-            ticket.handoff.sources = new Map(plan.research.sources.map(source => [source.id, source.anchor]));
-            ctx.addAdditionalContext?.(followThrough(limit - wave));
+          if (gaps.size) {
+            ticket.degraded = true;
+            ctx.addAdditionalContext?.(`Partial wave ${wave}: ${[...gaps].join(", ")}. Inspect delivery and worker failures. Preserve usable conclusions and cover only unanswered checks within operator limits. Do not rerun the same dispatch.`);
+          } else if (prepared || ticket.observations.size > before) ticket.freshWaves++;
+          if (request.persistent && prepared) {
+            ticket.handoff.sources = prepared.anchors;
+            ticket.handoff.degraded = ticket.degraded;
+            ctx.addAdditionalContext?.(`Save wave ${wave} with swarm_checkpoint now. Eligible evidence: ${[...prepared.anchors.keys()].join(", ")}. ${followThrough(limit - wave)}`);
           }
           const text = [notice, prepared?.references, summary].filter(Boolean).join("\n\n");
           return { content: [{ type: "text", text }], details: { feedId, wave } };
         } catch (error) {
-          ticket.failed = true;
-          if (!feed) throw error;
           const cancelled = runSignal.aborted;
+          ticket.failed = cancelled || !feed || ticket.waves === wave;
+          ticket.preflightFailed = !ticket.failed;
+          if (!feed) throw error;
           const message = cancelled ? "Swarm cancelled." : error instanceof Error ? error.message : String(error);
           if (!cancelled || !engineStarted) feed.emit({ kind: "error", round: 0, from: "Swarm", text: message });
           throw new Error(`${message}\nSwarm feed: ${feed.id}`);
         } finally {
           active = undefined;
-          if (consent === ticket && ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm · ${ticket.failed ? "failed" : "reviewing"} · wave ${wave}`);
+          if (consent === ticket && ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm ${feed?.id.slice(0, 8) ?? ""} · ${ticket.failed ? "failed" : "reviewing"} · wave ${wave}`);
         }
       },
     });
   });
 
   pi.registerCommand("swarm", {
-    description: `Review, investigate or implement: ${usage}`,
+    description: "Recruit a team to research, review or implement a goal: /swarm <goal>",
     handler: async (rawArgs, ctx) => {
       const headless = ctx.mode === "print" || ctx.mode === "json";
       const refuse = (message: string) => reportCommand(ctx, message, "error");
@@ -399,7 +675,6 @@ export default function swarm(pi: ExtensionAPI): void {
       if (!headless && !direct) return refuse("Submit /swarm directly from the composer.");
       if (ctx.sessionModes?.getState().plan.status === "active") request.readOnly = true;
       if (!ctx.isIdle() || consent || active) return refuse("Wait for the current OMP turn before running /swarm.");
-      const tools = pi.getActiveTools();
       const previous = request.resume ? lastCheckpoint(ctx) : undefined;
       if (request.resume && !previous) return refuse("No saved swarm comparison on this session branch.");
       let argv: string[] | undefined;
@@ -408,19 +683,21 @@ export default function swarm(pi: ExtensionAPI): void {
       } catch (error) {
         return refuse(error instanceof Error ? error.message : "Could not configure operator verification.");
       }
-      const activation: Activation = { kind: "command", text: `Boundless swarm request: ${crypto.randomUUID()}\n` };
-      if (!begin(ctx, activation, request, argv, { previous })) return refuse("A swarm is already running.");
+      const activation: Activation = { kind: "command", text: request.goal };
+      if (!begin(ctx, activation, request, argv, { previous })) return;
       const ticket = consent!;
       let rollbackGoal: (() => Promise<void>) | undefined;
       try {
-        if (request.board || request.verify) feedFor(ctx, ticket);
         rollbackGoal = await enterMode(ctx, request);
         ticket.lifetime.signal.throwIfAborted();
-        await pi.sendUserMessage(`${activation.text}${request.goal}\n\n${instructions(request, tools)}`);
+        const feed = feedFor(ctx, ticket);
+        // OMP may redact parts of the goal before storing or delivering it.
+        activation.text = `Swarm · ${feed.id.slice(0, 8)}\n`;
+        await pi.sendUserMessage(activation.text + request.goal);
       } catch (error) {
         ticket.failed = true;
         let message = error instanceof Error ? error.message : "Could not start swarm mode.";
-        if (rollbackGoal && !ticket.delivered && !delivered(ctx, activation)) {
+        if (rollbackGoal && !ticket.delivered && (!ticket.feed || !delivered(ctx, activation))) {
           try {
             await rollbackGoal();
           } catch (rollbackError) {
@@ -429,7 +706,59 @@ export default function swarm(pi: ExtensionAPI): void {
         }
         return refuse(message);
       } finally {
-        finish(ctx, ticket);
+        ticket.returned = true;
+        // In print mode sendUserMessage can resolve before agent_end arrives.
+        // Leave the consented jobs to that notification and session_stop.
+        const continuing = ticket.continuing ?? (ticket.activity?.hasBackgroundWork || hasDriver(ctx));
+        if (!continuing || ticket.failed || currentConsent(ctx) !== ticket) finish(ctx, ticket);
+      }
+    },
+  });
+
+  pi.registerCommand("swarm-roles", {
+    description: "List Swarm roles and OMP model pins, or create an editable template: /swarm-roles [init]",
+    handler: async (args, ctx) => {
+      const direct = directRoleInit;
+      directRoleInit = false;
+      if (ctx.agent.kind !== "main") return reportCommand(ctx, MAIN_ONLY, "error");
+      const init = args.trim() === "init";
+      if (!init && args.trim()) return reportCommand(ctx, "Usage: /swarm-roles [init]", "error");
+      if (init && (fromBridge() || !ctx.isIdle() ||
+        ((ctx.mode === "print" || ctx.mode === "json") ? !explicitPrint("/swarm-roles init") : !direct))) {
+        return reportCommand(ctx, "Submit /swarm-roles init directly in an idle main session.", "error");
+      }
+      try {
+        await reportCommand(ctx, init ? initializeRoles() : describeRoles(ctx), "info");
+      } catch (error) {
+        await reportCommand(ctx, error instanceof Error ? error.message : "Cannot read swarm roles.", "error");
+      }
+    },
+  });
+
+  pi.registerCommand("swarm-board", {
+    description: "Open a live Tern board, list runs or select by ID: /swarm-board [list | id]",
+    handler: async (rawArgs, ctx) => {
+      if (ctx.agent.kind !== "main") return reportCommand(ctx, MAIN_ONLY, "error");
+      const arg = rawArgs.trim();
+      try {
+        const activeId = consent?.sessionId === ctx.sessionManager.getSessionId() ? consent?.feed?.id : undefined;
+        let id = arg && arg !== "list" ? resolveRunId(arg) : activeId;
+        if (!id || arg === "list") {
+          const runs = liveBoards();
+          const labels = runs.map(run => run.label);
+          if (arg === "list" || (runs.length > 1 && !ctx.hasUI)) {
+            return reportCommand(ctx, labels.length ? labels.join("\n") : "No live swarms on this host.", "info");
+          }
+          if (runs.length > 1) {
+            const selected = await ctx.ui.select("Open Swarm Board", labels);
+            if (!selected) return;
+            id = runs.find(run => run.label === selected)?.id;
+          } else id = runs[0]?.id ?? lastFeed(ctx);
+        }
+        if (!id) return reportCommand(ctx, "No live swarms or saved board in this session. Use /swarm-board <id> to open a saved run.", "info");
+        await reportCommand(ctx, await openBoard(id), "info");
+      } catch (error) {
+        await reportCommand(ctx, error instanceof Error ? error.message : String(error), "error");
       }
     },
   });
@@ -444,9 +773,9 @@ export default function swarm(pi: ExtensionAPI): void {
       if (split || board) args.pop();
       const [id] = args;
       if (args.length > 1 || id?.startsWith("-")) return reportCommand(ctx, `Usage: ${FEED_USAGE}`, "error");
-      const feedId = id ?? lastFeed(ctx);
-      if (!feedId) return reportCommand(ctx, "No swarm feed in this session. Pass a feed ID or run /swarm <goal>.", "error");
       try {
+        const feedId = id ? resolveRunId(id) : lastFeed(ctx);
+        if (!feedId) return reportCommand(ctx, "No swarm feed in this session. Pass a feed ID or run /swarm <goal>.", "error");
         await reportCommand(ctx, await (board ? openBoard(feedId) : showFeed(feedId, split)), "info");
       } catch (error) {
         await reportCommand(ctx, error instanceof Error ? error.message : String(error), "error");

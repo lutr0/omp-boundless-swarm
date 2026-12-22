@@ -1,6 +1,6 @@
 {
   "name": "omp-boundless-swarm",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Boundless research, isolated coding teams and live Tern boards for Oh My Pi",
   "type": "module",
   "files": ["extensions", "agents", "README.md"],
