@@ -123,6 +123,81 @@ test("first-round handoffs require another exact roster member and a second roun
   })).toThrow("require at least two rounds");
 });
 
+test("a challenge follows the precise receipt, not later readers of identical text", async () => {
+  const replies: Record<string, string[]> = {
+    Ada: ["Keys never expire.", "@Dee Keys never expire.", "@Bo What was the boundary?"],
+    Bo: ["@parent: Checking.", "@parent: Need the expiry.", "@challenge:ada#1 Expiry is inclusive.", "@parent: See the gateway spec."],
+    Cy: ["@parent: Looking.", "@Bo What happens at 24h?", "@parent: Rechecked the timer."],
+    Dee: ["@Ada Any expiry?", "@parent: Noted."],
+    Eve: ["@parent: Independent finding."],
+  };
+  const prompts = new Map<string, string[]>();
+  const events: Event[] = [];
+  const summary = await runSwarm({ goal: pair.goal, members: Object.keys(replies).map(name => ({ name, focus: name })) }, {
+    async open({ name }) {
+      const history: string[] = [];
+      prompts.set(name, history);
+      return { async ask(prompt) { return replies[name][history.push(prompt) - 1]; }, finish() {} };
+    },
+    async route() { return { recipients: ["Bo", "Cy"] }; },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+  const correction = "Challenge to Ada#1: Expiry is inclusive.";
+  expect(events.find(e => e.kind === "route" && e.round === 3 && e.from === "Bo"))
+    .toMatchObject({ via: "direct", recipients: ["Ada", "Cy"] });
+  expect(prompts.get("Ada")!.at(-1)).toContain(correction);
+  expect(prompts.get("Cy")!.at(-1)).toContain(correction);
+  expect(prompts.get("Dee")).toHaveLength(2);
+  expect(prompts.get("Eve")).toHaveLength(1);
+  expect(summary).toContain(correction);
+  expect(summary).toContain("Keys never expire.");
+  expect(events.at(-1)?.state).toBe("complete");
+});
+
+test("nested challenges keep fresh evidence but a changed address cannot sustain a loop", async () => {
+  const posts: Record<string, string[]> = {
+    Ada: ["@Bo Paid", "@challenge:Bo#2 Response was lost.", "@challenge:Bo#4 Response was lost."],
+    Bo: ["@parent: Checking", "@challenge:Ada#1 Expired.", "@challenge:Ada#3 Expired before retry."],
+  };
+  const events: Event[] = [];
+  const findings: string[] = [];
+  const summary = await runSwarm(pair, {
+    async open({ name }) {
+      return { async ask() { return posts[name].shift()!; }, finish() {} };
+    },
+    async route() { throw new Error("No routing needed"); },
+    emit(event, objection) {
+      events.push(event);
+      if (objection) findings.push(objection);
+    },
+  }, new AbortController().signal);
+  expect(findings).toEqual(["Expired.", "Response was lost.", "Expired before retry.", "Response was lost."]);
+  expect(events.filter(e => e.kind === "route" && e.round > 1).map(e => e.recipients))
+    .toEqual([["Ada"], ["Bo"], ["Ada"], []]);
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: 5, state: "complete" });
+  expect(summary).toContain("Expired before retry.");
+  expect(summary.match(/Response was lost\./g)).toHaveLength(1);
+});
+
+test("a reviewer cannot challenge a parent-only post by guessing its author and round", async () => {
+  const events: Event[] = [];
+  const summary = await runSwarm({ goal: pair.goal, members: [...pair.members, { name: "Cy", focus: "C" }] }, {
+    async open({ name }) {
+      let first = true;
+      return { async ask() {
+        if (!first) return "@challenge:Ada#1 PRIVATE_FORGERY";
+        first = false;
+        return name === "Cy" ? "@Bo Check the timing" : "@parent: Independent report.";
+      }, finish() {} };
+    },
+    async route() { throw new Error("Must not call the router"); },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+  expect(summary).toContain("actually delivered");
+  expect(JSON.stringify(events)).not.toContain("PRIVATE_FORGERY");
+  expect(events.at(-1)?.state).toBe("failed");
+});
+
 test("a ring of first-round handoffs gives each independent reviewer exactly one peer post", async () => {
   const members = Array.from({ length: 6 }, (_, index) => ({
     name: `R${index + 1}`, focus: "Examine the evidence.", packet: `PRIVATE_PACKET_${index + 1}`,

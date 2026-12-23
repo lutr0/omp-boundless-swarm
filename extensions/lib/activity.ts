@@ -19,7 +19,7 @@ type TrackedJob = { agentId?: string; terminal?: State };
 type Call = {
   claims: Set<string>; owners: Map<string, { name: string; role: string }>; unnamed: Map<string, number>;
   expected: number; rows: Map<string, Row>; jobs?: Map<string, TrackedJob>; final?: boolean; finalFailed?: boolean;
-  failed?: boolean; mismatched?: boolean; requiresPatch: boolean; appliedPatch?: boolean; aggregate?: State;
+  failed?: boolean; mismatched?: boolean; role: string; requiresPatch: boolean; appliedPatch?: boolean; aggregate?: State;
 };
 
 function phase(status: string | undefined): State | undefined {
@@ -78,7 +78,7 @@ export class Activity {
   #completed = 0;
   failed = false;
   #timer?: ReturnType<ExtensionContext["setInterval"]>;
-  constructor(readonly ctx: ExtensionContext, readonly feed: Feed) {}
+  constructor(readonly ctx: ExtensionContext, readonly feed: Feed, readonly onSettled?: (role: string) => void) {}
 
   admit(id: string, items: readonly Item[], context?: string): string | undefined {
     if (this.#ledger.has(id)) return "Duplicate swarm dispatch.";
@@ -109,7 +109,10 @@ export class Activity {
       if (claims.values().some(claimed)) return "Work already claimed. Check swarm_work and join the existing owner instead of duplicating it.";
     }
     for (const claim of claims) this.#claims.add(claim);
-    const call: Call = { claims, owners, unnamed, rows: new Map(), requiresPatch: items.some(item => item.agent === "swarm-builder"), expected: items.length };
+    const call: Call = {
+      claims, owners, unnamed, rows: new Map(), role: items[0].agent,
+      requiresPatch: items.some(item => item.agent === "swarm-builder"), expected: items.length,
+    };
     this.#ledger.set(id, call);
     this.#calls.set(id, call);
   }
@@ -203,6 +206,7 @@ export class Activity {
       return;
     }
     this.#completed++;
+    this.onSettled?.(call.role);
   }
 
   update(id: string, details: Details | undefined, final: boolean, failed = false, appliedPatch?: () => boolean) {

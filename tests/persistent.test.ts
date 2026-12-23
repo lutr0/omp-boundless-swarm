@@ -422,6 +422,60 @@ test.each([
   }
 }, 16000);
 
+test("one plain goal moves between ordinary review, sourced investigation and independent recheck", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-adaptive-"));
+  const source = { id: "S1", anchor: "schedule.txt:1", excerpt: "Release candidates ship Wednesday; stable releases ship Friday." };
+  const question = "Which day is the stable release?";
+  const sequence: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const { model, messages, tools } = await req.json();
+      const advice = fixtureAdvice(model, messages, tools, scope => scope === "project" ? scheduleAdvice : releaseAdvice);
+      if (advice) return advice;
+      const answer = (content: string) => fixtureChunk(model, { role: "assistant", content });
+      if (model !== "parent") return answer(JSON.stringify(messages).includes(source.excerpt)
+        ? "Stable releases ship Friday [S1]." : "Distinguish release candidates from stable releases.");
+      if (!tools || !messages.some((m: FixtureMessage) => m.role === "user")) {
+        return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
+      }
+      const latest = JSON.stringify(messages.at(-1)?.content);
+      const dispatch = (id: string, investigation = false) => {
+        sequence.push(id);
+        return fixtureCall(model, id, "swarm", { goal: question, rounds: 1,
+          tracks: [{ focus: question, sourceIds: investigation ? [source.id] : null }],
+          research: investigation ? { scope: "project", question, sources: [source] } : null });
+      };
+      if (!sequence.length) return dispatch("assess");
+      if (sequence.length === 1 && latest.includes("Test the strongest objection")) return dispatch("investigate", true);
+      if (sequence.length === 2 && latest.includes("Compare the sourced alternatives")) return dispatch("recheck");
+      return answer("Compared the two schedules.");
+    },
+  });
+  try {
+    await writeFile(join(dir, "schedule.txt"), source.excerpt);
+    const [exit, out, err] = await runFixture(dir, server.url, `/swarm ${question}`, { direct: true });
+    expect(exit, out + err).toBe(0);
+    expect(sequence, out + err).toEqual(["assess", "investigate", "recheck"]);
+    const feeds = join(dir, ".omp/agent/swarm");
+    const boards = (await readdir(feeds)).filter(file => file.endsWith(".swarm"));
+    expect(boards).toHaveLength(1);
+    const events = (await Bun.file(join(feeds, boards[0])).text()).trim().split("\n").map(line => JSON.parse(line));
+    expect(events.filter(row => row.kind === "start").map(row => row.wave)).toEqual([1, 2, 3]);
+    const findings = events.filter(row => row.kind === "post" && row.round === 1);
+    expect(findings.filter(row => row.wave === 2 && row.text.includes("Friday [S1]"))).toHaveLength(4);
+    expect(findings.filter(row => row.wave === 3 && row.text.includes("Distinguish release candidates"))
+      .map(row => row.from).sort()).toEqual(["Analyst1", "Critic1", "Dreamer1", "Tester1"]);
+    expect(events.filter(row => row.kind === "post" && row.role === "advisor").map(row => row.text)).toEqual([
+      "Advisor challenge [review]", "Advisor accepted [review]", "Advisor challenge [project]", "Advisor accepted [project]",
+    ]);
+    expect(events.at(-1)).toMatchObject({ kind: "close", state: "complete" });
+  } finally {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 16000);
+
 test("compact research dispatch fans out 13 questions into 52 reviewers with local challenges and no cross-track packets", async () => {
   const dir = await mkdtemp(join(tmpdir(), "swarm-tracks-"));
   const sources = Array.from({ length: 13 }, (_, i) => ({
@@ -561,6 +615,7 @@ test.each(["/swarm Compare release dates", "Use a swarm to compare release dates
     const boards = (await readdir(dirpath)).filter(file => file.endsWith(".swarm"));
     expect(boards).toHaveLength(1);
     const events = (await Bun.file(join(dirpath, boards[0])).text()).trim().split("\n").map(line => JSON.parse(line));
+    expect(events.filter(event => event.text.startsWith("Goal check")).map(event => event.wave)).toEqual([2]);
     expect(events.filter(event => event.kind === "start" || event.kind === "state" && event.text === "Advisor accepted [review]")
       .map(event => event.kind === "start" ? event.wave : event.text)).toEqual([1, 2, "Advisor accepted [review]"]);
     expect(events.at(-1)).toMatchObject({ kind: "close", state: "complete" });

@@ -65,7 +65,7 @@ export function installCheckpoints(pi: ExtensionAPI, get: (ctx: ExtensionContext
     if (session.agent.kind !== "main") return;
     pi.registerTool({
       name: "swarm_checkpoint", label: "Swarm handoff", loadMode: "essential", deferrable: false,
-      description: "Persistent swarm only. Save a screened comparison once per completed wave with that wave's sourceIds, best incumbent, strongest alternative and next decisive check. Read the previous handoff only with --resume. Claims are not verification.",
+      description: "Persistent swarm only. Save a screened comparison once per completed wave with that wave's sourceIds, best incumbent, strongest alternative and next decisive check. Read only an explicitly authorized prior handoff. Claims are not verification.",
       parameters: Type.Object({ action: Type.Union([save, Type.Object({ op: Type.Literal("read") }, { additionalProperties: false })]) }, { additionalProperties: false }),
       async execute(_id, { action }, signal, _update, ctx) {
         signal?.throwIfAborted();

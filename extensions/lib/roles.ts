@@ -28,7 +28,7 @@ export function initializeRoles(): string {
   const dir = dirname(path);
   const template = [
     '# Optional model: kimi or model: "@reviewer" (an OMP model role).',
-    '# Add a named discussion role with instructions; select it using /swarm --roles=analyst,critic.',
+    '# Add a named discussion role with instructions; describe when to use it in your goal.',
     ...Object.entries(defaults).map(([name, instructions]) => `${name}:\n  instructions: ${JSON.stringify(instructions)}`),
     '# Native agents take a model only. Edit their instructions in OMP agents/*.md.',
     ...native.map(name => `# ${name}: {model: deepseek}`), "",
@@ -133,7 +133,7 @@ export function advisorProfile(ctx: ExtensionContext, roles: Roles) {
 
 export function describeRoles(ctx: ExtensionContext): string {
   const roles = loadRoles();
-  const lines = [`Edit ${rolePath()} (create with /swarm-roles init).`, "Discussion · /swarm --roles=analyst,critic <goal>"];
+  const lines = [`Edit ${rolePath()} (create with /swarm-roles init).`, "Discussion · /swarm <goal> · the coordinator chooses roles"];
   const model = (name: string, fallback: string) => {
     const spec = roles.get(name)?.model;
     if (!spec) return fallback;

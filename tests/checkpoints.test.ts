@@ -347,6 +347,9 @@ const scenarios = {
     const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
     const review = await session.dispatch("session_stop", stop);
     assert.equal(review?.continue, true);
+    assert.equal(review.additionalContext.split("Project scouts returned.").length, 2);
+    assert.match(review.additionalContext, /Public scouts returned/);
+    assert.doesNotMatch(review.additionalContext, /A patch landed/);
     await session.dispatch("agent_end", { willContinue: true });
     await session.dispatch("before_agent_start", { reason: "prompt", prompt: review.additionalContext });
     // The stand-in coordinator never submits advice. Both uncovered scopes
@@ -418,6 +421,16 @@ const scenarios = {
     const events = await run.events();
     assert.equal(events.filter(event => event.text?.startsWith("Auto-steer")).length, 1);
     assert.equal(events.at(-1).state, "failed");
+
+    // No turn_end before settlement and no replacement batch: the
+    // successful scout's evidence still needs a separate decision.
+    const mixed = await runningSwarm();
+    mixed.settle("Count");
+    assert.match((await mixed.session.dispatch("session_stop", stop)).additionalContext, /failed or is unconfirmed/);
+    const review = await mixed.session.dispatch("session_stop", stop);
+    assert.match(review.additionalContext, /Public scouts returned/);
+    assert.doesNotMatch(review.additionalContext, /Project scouts returned/);
+    await mixed.session.end();
   },
   async autoReview() {
     const run = await runningSwarm([], "--agents=3 compare counts");
