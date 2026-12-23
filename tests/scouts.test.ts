@@ -217,7 +217,7 @@ test("native request tools are role scoped; a fallback cannot forward the scout'
 });
 
 const nativeTest = process.env.SWARM_NATIVE_SMOKE === "1" ? test : test.skip;
-nativeTest("native asynchronous project scout fanout completes every worker without regressing feed state", async () => {
+nativeTest("native asynchronous project scouts stay owned through operator steering and resume on delivery", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scouts-native-"));
   const repo = join(dir, "repo");
   const agents = join(repo, ".omp/agents");
@@ -225,6 +225,11 @@ nativeTest("native asynchronous project scout fanout completes every worker with
     name: `Scout${i + 1}`, path: `specimen-${i + 1}.txt`, evidence: `Fixture observation [${i + 1}].`,
   }));
   const completion = "All eight project observations verified.";
+  const steer = "Check all eight observations before signing off.";
+  let coordinatorReceived = false;
+  let soloSteps = 0;
+  let autoSteered = false;
+  let rawSteerForwarded = false;
   const scheduled = Promise.withResolvers<void>();
   const inspected = Promise.withResolvers<void>();
   let launched = false;
@@ -246,6 +251,7 @@ nativeTest("native asynchronous project scout fanout completes every worker with
         index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) },
       }] });
       if (model === deepseek.id) {
+        rawSteerForwarded ||= JSON.stringify(messages).includes(steer);
         // A blocking task could not return its scheduling receipt while the scouts are held here.
         await scheduled.promise;
         const assignment = JSON.stringify(messages.findLast(message => message.role === "user")?.content ?? "");
@@ -258,7 +264,11 @@ nativeTest("native asynchronous project scout fanout completes every worker with
         return respond({ content: scout.evidence });
       }
       if (model !== "parent") throw new Error(`Unexpected model: ${model}`);
+      coordinatorReceived ||= JSON.stringify(messages).includes(steer);
       if (!launched) {
+        if (soloSteps < 2) return call("scope_" + ++soloSteps, "read", { path: "overview.txt" });
+        autoSteered = JSON.stringify(messages).includes("Swarm auto-steer:");
+        if (!autoSteered) return respond({ content: "No delegation guidance." });
         launched = true;
         return call("fixture_batch", "task", {
           i: "Checking project observations", context: "Only the assigned disposable first-party fixture files are in scope.",
@@ -272,11 +282,11 @@ nativeTest("native asynchronous project scout fanout completes every worker with
       }
       if (!attemptedStop) {
         attemptedStop = true;
-        // The first completions must wake the same command with the second
-        // group still owned, not open an unrelated follow-up session.
-        scheduled.resolve();
+        // Hold every scout until the native idle steer wakes the parent.
         return respond({ content: "Dispatch complete." });
       }
+      if (!coordinatorReceived) return respond({ content: "Still waiting for correction." });
+      scheduled.resolve();
       if (!indexed) {
         const work = messages.find(message => message.role === "tool" && message.tool_call_id === "fixture_work");
         if (!work) return call("fixture_work", "swarm_work", {});
@@ -301,6 +311,7 @@ nativeTest("native asynchronous project scout fanout completes every worker with
     });
     await Promise.all([
       copyFile(join(import.meta.dir, "../agents/swarm-project.md"), join(agents, "swarm-project.md")),
+      writeFile(join(repo, "overview.txt"), "Each independent check has a separate file."),
       ...scouts.map(({ path, evidence }) => writeFile(join(repo, path), `${evidence}\n`)),
       writeFile(join(dir, "models.yml"), JSON.stringify({ providers: {
         fixture: provider(`${server.url}v1`, "parent"), boundless: provider(deepseek.baseUrl, deepseek.id),
@@ -310,7 +321,17 @@ nativeTest("native asynchronous project scout fanout completes every worker with
         async: { enabled: true }, task: { batch: true, maxConcurrency: 4, completionProbe: false },
         memory: { backend: "off" }, autolearn: { enabled: false },
       })),
-      writeFile(adapter, `export default function transport() {
+      writeFile(adapter, `export default function transport(pi) {
+        let sent = false;
+        pi.on("agent_end", (event, ctx) => {
+          if (sent || !event.willContinue || ctx.agent.kind !== "main" || !ctx.getAsyncJobSnapshot()?.running.some(job => job.type === "task")) return;
+          sent = true;
+          // Submit on the next event-loop turn, after agent_end unwinds.
+          setImmediate(async () => {
+            if (!ctx.isIdle()) throw new Error("Expected an idle scheduling pause");
+            await pi.sendUserMessage(${JSON.stringify(steer)}, { deliverAs: "steer", attribution: "user" });
+          });
+        });
         const native = globalThis.fetch;
         globalThis.fetch = Object.assign((url, init) => {
           const target = String(url?.url ?? url);
@@ -335,12 +356,19 @@ nativeTest("native asynchronous project scout fanout completes every worker with
     expect(exit, diagnostic).toBe(0);
     expect(stdout, diagnostic).toContain(completion);
     expect(indexed).toBe(true);
+    expect(autoSteered).toBe(true);
+    expect(coordinatorReceived).toBe(true);
+    expect(rawSteerForwarded).toBe(false);
 
     const feedDir = join(dir, ".omp/agent/swarm");
     const feeds = (await readdir(feedDir)).filter(file => file.endsWith(".swarm"));
     expect(feeds).toHaveLength(1);
     const events = (await Bun.file(join(feedDir, feeds[0])).text()).trim().split("\n")
       .map(line => JSON.parse(line) as { kind: string; from: string; role?: string; state?: string });
+    expect(JSON.stringify(events)).not.toContain(steer);
+    expect(events.filter(event => "text" in event && String(event.text).startsWith("Auto-steer"))).toHaveLength(1);
+    expect(events.filter(event => event.kind === "state" && event.from === "Swarm" &&
+      "text" in event && event.text === "Operator steer received by coordinator")).toHaveLength(1);
     const states = events.filter(event => event.kind === "state" && event.role === project);
     expect(new Set(states.map(event => event.from.toLowerCase()))).toEqual(new Set(scouts.map(scout => scout.name.toLowerCase())));
     for (const { name } of scouts) {

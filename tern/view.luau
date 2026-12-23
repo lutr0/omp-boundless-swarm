@@ -115,6 +115,16 @@ local function header(state, cols)
 	end
 	if state.pin then table.insert(items, badge("pin", "Pinned", "warning")) end
 	table.insert(items, badge("phase", status[1], status[2], status[3]))
+	if state.live_pane then
+		if state.steering then
+			table.insert(items, button("steer", "Steer in OMP", "steer", {
+				size = "sm", keys = { "s" }, title = "Focus the owning OMP pane to type your steer",
+			}))
+		end
+		if not state.steering or state.steer_failed then
+			table.insert(items, text("steer-hint", "To steer, type in OMP pane " .. state.live_pane .. ".", "muted"))
+		end
+	end
 	return row("heading", items, { align = "center", gap = "md", wrap = true, role = "sw-head" })
 end
 

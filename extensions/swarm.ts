@@ -5,9 +5,9 @@ import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { Type, type TSchema } from "@sinclair/typebox";
 import { runSwarm, validatePlan } from "./lib/swarm-engine";
-import { createFeed, liveBoards, openBoard, resolveRunId, showFeed, type Feed } from "./lib/swarm-feed";
+import { availableBoards, createFeed, openBoard, resolveRunId, showFeed, type Feed } from "./lib/swarm-feed";
 import { createDecision } from "./lib/decision";
-import { delivered, explicitPrint, fromBridge, installKeyword, type Activation } from "./lib/activation";
+import { delivered, explicitPrint, fromBridge, installKeyword, operatorSteer, type Activation } from "./lib/activation";
 import { Activity, installActivity } from "./lib/activity";
 import { enterMode, hasDriver, verificationArgs, verify } from "./lib/control";
 import { installBuilders } from "./lib/builders";
@@ -34,6 +34,10 @@ type Ticket = {
   investigation: Investigation;
   handoff: Handoff;
   feed?: Feed;
+  pendingSteers: number;
+  scoped?: boolean;
+  operatorDirected?: boolean;
+  nudged?: Set<"dispatch" | "review" | "recovery">;
   activity?: Activity;
   waves: number;
   observations: Set<bigint>;
@@ -204,6 +208,46 @@ async function reportCommand(ctx: ExtensionContext, message: string, level: "inf
   }
 }
 
+// Keep free-form goals such as "board layout has incorrect spacing" intact.
+function boardArgs(args: string): string | undefined {
+  const text = args.trim();
+  if (text === "board") return "";
+  // A typo in an ID must never become a billable delegation request.
+  return /^board\s+(\S+)$/.exec(text)?.[1];
+}
+
+function steerArgs(args: string): string | undefined {
+  const match = /^steer(?:\s+([\s\S]*))?$/.exec(args.trim());
+  if (match) return match[1] ?? "";
+}
+
+async function boardCommand(rawArgs: string, ctx: ExtensionContext) {
+  if (ctx.agent.kind !== "main") return reportCommand(ctx, MAIN_ONLY, "error");
+  const arg = rawArgs.trim();
+  try {
+    let id: string;
+    if (arg && arg !== "list") {
+      id = resolveRunId(arg);
+    } else {
+      const runs = availableBoards(arg === "list" ? "live" : "all");
+      if (!runs.length) return reportCommand(ctx, arg ? "No live swarms on this host." : "No swarm boards on this host.", "info");
+      if (arg || (!ctx.hasUI && runs.length > 1)) {
+        return reportCommand(ctx, runs.map(run => run.label).join("\n"), "info");
+      }
+      if (runs.length === 1) id = runs[0].id;
+      else {
+        const selected = await ctx.ui.select("Open Swarm Board", runs.map(run => run.label));
+        const run = runs.find(run => run.label === selected);
+        if (!run) return;
+        id = run.id;
+      }
+    }
+    await reportCommand(ctx, await openBoard(id), "info");
+  } catch (error) {
+    await reportCommand(ctx, error instanceof Error ? error.message : String(error), "error");
+  }
+}
+
 export default function swarm(pi: ExtensionAPI): void {
   const assertSafe = installSwarmSafety(pi);
   let consent: Ticket | undefined;
@@ -262,7 +306,7 @@ export default function swarm(pi: ExtensionAPI): void {
     const duration = request.minutes ? request.minutes * 60_000 : Infinity;
     const ticket: Ticket = {
       sessionId: ctx.sessionManager.getSessionId(), activation, request, argv, handoff, roles,
-      investigation: new Investigation(), waves: 0, observations: new Set(), freshWaves: 0, reviewed: 0, failed: false,
+      investigation: new Investigation(), waves: 0, observations: new Set(), freshWaves: 0, reviewed: 0, failed: false, pendingSteers: 0,
       deadline: Date.now() + duration, lifetime: new AbortController(), repairs: 0, repairProgress: false, verified: false,
     };
     consent = ticket;
@@ -276,6 +320,43 @@ export default function swarm(pi: ExtensionAPI): void {
     return true;
   }
 
+  function recordSteers(ticket: Ticket) {
+    // Keyword runs have no board until the first dispatch. Retain only
+    // a count until then, never the contents of the operator's messages.
+    if (!ticket.feed) return;
+    while (ticket.pendingSteers > 0) {
+      ticket.feed.emit({
+        kind: "state", from: "Swarm", round: 0, state: "running", text: "Operator steer received by coordinator",
+      });
+      ticket.pendingSteers--;
+    }
+  }
+
+  // An aside joins the next native step; unlike user steering it cannot
+  // interrupt a worker batch. Never send it into an idle or unrelated turn.
+  async function advise(content: string) {
+    await pi.sendMessage({ customType: "swarm-guidance", display: false, content }, { deliverAs: "aside" });
+  }
+
+  function courseCorrection(ticket: Ticket) {
+    if (ticket.operatorDirected || ticket.activation.kind === "ratchet" || ticket.preflightFailed ||
+        dispatchRefusal(ticket) || needsCheckpoint(ticket) || ticket.repairs || ticket.activity?.pending) return;
+    // A failure is sticky, but recovery and mandatory review are separate
+    // obligations. Do not turn the same failed dispatch into a retry loop.
+    const failed = ticket.activity?.failed && !ticket.nudged?.has("recovery");
+    const issue = failed ? "Native work failed or is unconfirmed" : missingWork(ticket);
+    if (!issue) return;
+    const reason = failed ? "recovery" : ticket.activity ? "review" : "dispatch";
+    if (reason === "review" && !ticket.request.research && !ticket.request.roles && !ticket.request.agents) return;
+    if (ticket.nudged?.has(reason)) return;
+    (ticket.nudged ??= new Set()).add(reason);
+    ticket.feed?.emit({ kind: "state", state: "review", from: "Swarm", round: 0, text: `Auto-steer · ${issue}` });
+    const action = failed
+      ? "Check swarm_work and the failed receipts. Retain useful results, check isolated patches before editing, and cover only unresolved work with a changed approach. Do not revive cancelled assignments."
+      : "Delegate now: use swarm for independent review and native swarm tasks for uncovered work. Honor the requested roster, research evidence and role constraints. Never duplicate existing assignments.";
+    return `Swarm auto-steer: ${issue}. ${action} Stay within the original approvals, privacy rules and limits. If stopped or blocked, explain why and finish instead.`;
+  }
+
   function feedFor(ctx: ExtensionContext, ticket: Ticket) {
     if (ticket.feed) return ticket.feed;
     const feed = ticket.feed = createFeed(ticket.request.research ? "research" : "adaptive");
@@ -283,6 +364,7 @@ export default function swarm(pi: ExtensionAPI): void {
     const { request } = ticket;
     feed.emit({ kind: "state", from: "Swarm", round: 0, state: "running",
       text: [ticket.activation.kind, request.research ? "research" : "adaptive", request.readOnly || ticket.activation.kind === "ratchet" ? "read only" : "automatic team", request.minutes && `${request.minutes} min`].filter(Boolean).join(" · ") });
+    recordSteers(ticket);
     if (ctx.hasUI) ctx.ui.setStatus(STATUS, `Swarm · ${feed.id.slice(0, 8)} · /swarm-board`);
     if (request.board || (process.env.OMP_SWARM_BOARD === "auto" && process.env.TERN_PANE)) {
       void openBoard(feed.id).catch(error => {
@@ -325,14 +407,55 @@ export default function swarm(pi: ExtensionAPI): void {
   installActivity(pi, ctx => ctx.agent.kind === "main" && consent?.sessionId === ctx.sessionManager.getSessionId()
     ? consent?.activity : undefined, appliedTaskPatch);
 
-  pi.on("message_start", (event, ctx) => {
+  pi.on("message_start", async (event, ctx) => {
     const ticket = consent;
     if (!ticket || ticket.activation.kind === "ratchet" || event.message.role !== "user" ||
         ctx.sessionManager.getSessionId() !== ticket.sessionId) return;
+    if (operatorSteer(event.message)) {
+      // Delivery is native: never re-inject, broadcast or log the user's text.
+      // A steer alone cannot activate a ticket, even if it quotes the header.
+      if (ticket.delivered) {
+        ticket.operatorDirected = true;
+        ticket.pendingSteers++;
+        recordSteers(ticket);
+        if (ticket.activity?.pending && !ctx.isIdle() && !dispatchRefusal(ticket)) {
+          const live = ticket.activity.work(true).flatMap(batch => batch.workers)
+            .filter(worker => worker.state === "running").map(worker => `${worker.name} (${worker.role})`);
+          if (live.length) await advise(`Operator correction. Running swarm owners: ${live.join(", ")}. Respect stop and scope changes first. Redirect affected owners now via agent:// with only the screened change; never forward the raw message, broaden permissions or duplicate work.`);
+        }
+      }
+      return;
+    }
     if (ticket.delivered) return finish(ctx, ticket, true);
     const first = typeof event.message.content === "string" ? event.message.content : event.message.content[0];
     const text = typeof first === "string" ? first : first?.type === "text" ? first.text : undefined;
     ticket.delivered = ticket.activation.kind === "keyword" ? text === ticket.activation.text : !!text?.startsWith(ticket.activation.text);
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    // Let the parent scope the job first. Intervene on sustained solo work
+    // or a failed batch, never on a timer, an idle turn or a pending steer.
+    const ticket = consent;
+    if (!ticket?.delivered || ctx.agent.kind !== "main" || active || ctx.isIdle() || ctx.hasPendingMessages() ||
+        event.message.role !== "assistant" || event.message.stopReason !== "toolUse" || currentConsent(ctx) !== ticket) return;
+    if (ticket.operatorDirected) {
+      // A status lookup, join or todo update can be part of stopping. Only
+      // substantive work shows the coordinator chose to continue.
+      if (!event.toolResults.some(result => !result.isError &&
+          /^(task|swarm|read|find|grep|glob|web_search|edit|write|bash)$/.test(result.toolName))) return;
+      ticket.operatorDirected = false;
+      ticket.scoped = false;
+      return;
+    }
+    if (!ticket.activity?.failed) {
+      if (!event.toolResults.some(result => /^(read|find|grep|glob|web_search|edit|write|bash)$/.test(result.toolName))) return;
+      if (!ticket.scoped) {
+        ticket.scoped = true;
+        return;
+      }
+    }
+    const guidance = courseCorrection(ticket);
+    if (guidance) await advise(guidance);
   });
 
   // OMP returns control to a slash command during an async scheduling pause.
@@ -354,17 +477,25 @@ export default function swarm(pi: ExtensionAPI): void {
     const interrupted = event.signal.aborted || last?.role !== "assistant" || last.stopReason !== "stop";
     const { request } = ticket;
     ticket.activity?.refresh();
-    if (interrupted || ticket.failed || active || ctx.hasPendingMessages() || hasDriver(ctx)) {
+    if (!interrupted && !ticket.failed && ctx.hasPendingMessages()) return;
+    if (interrupted || ticket.failed || active || hasDriver(ctx)) {
       if (ticket.activation.kind !== "command" || interrupted) finish(ctx, ticket, interrupted);
       return;
     }
     // session_stop runs only once native async deliveries are idle. Anything
     // still missing now is unconfirmed, not a reason to poll the model.
-    if (ticket.activity?.pending) {
+    // If the coordinator yielded after an operator interjection without
+    // resuming work, respect that decision across every continuation path.
+    if (ticket.activity?.pending || ticket.operatorDirected) {
       finish(ctx, ticket);
       return;
     }
     const progress = ticket.freshWaves + (ticket.activity?.completedBatches ?? 0);
+    const correction = courseCorrection(ticket);
+    if (correction) {
+      ticket.reviewed = progress;
+      return { continue: true, additionalContext: correction };
+    }
     // Give the coordinator one opportunity to persist each comparison, even
     // at the wave limit. Never invent a comparison or start a retry loop.
     if (needsCheckpoint(ticket) && ticket.remindedWave !== ticket.waves && !request.goalMode) {
@@ -491,13 +622,31 @@ export default function swarm(pi: ExtensionAPI): void {
   pi.on("session_tree", (_event, ctx) => reset(ctx));
   pi.on("session_clear", (_event, ctx) => reset(ctx));
   pi.on("session_shutdown", (_event, ctx) => reset(ctx));
-  pi.on("input", (event, ctx) => {
+  pi.on("input", async (event, ctx) => {
     directRoleInit = event.source !== "extension" && ctx.agent.kind === "main" && ctx.isIdle() &&
       event.text.trim() === "/swarm-roles init";
-    directCommand = event.source !== "extension" && ctx.agent.kind === "main" && ctx.isIdle()
-      ? /^\/swarm\s+([\s\S]+)$/.exec(event.text.trim())?.[1] : undefined;
-    if (event.source !== "extension" && consent && (ctx.isIdle() || consent.activation.kind === "keyword") &&
-        !/^\/swarm-(?:feed|board)(?:\s|$)|^\/swarm-roles$/.test(event.text.trim())) reset(ctx);
+    const text = event.text.trim();
+    const args = /^\/swarm\s+([\s\S]+)$/.exec(text)?.[1];
+    const steering = args !== undefined && steerArgs(args) !== undefined;
+    directCommand = event.source !== "extension" && ctx.agent.kind === "main" && (steering || ctx.isIdle()) ? args : undefined;
+    if (steering) return;
+    // Busy input already goes through OMP's native queue, including its
+    // explicit follow-up mode. Bridge only the idle gap between async turns.
+    if (event.source === "interactive" && ctx.agent.kind === "main" && ctx.isIdle() && !fromBridge() &&
+        consent?.delivered && (consent.continuing || consent.activity?.pending) &&
+        consent.activation.kind !== "ratchet" && !dispatchRefusal(consent) && currentConsent(ctx) === consent) {
+      // Leave commands and explicit yield-queue prompts to the native UI.
+      // A later ordinary user message, not typing a command, ends the run.
+      if ((!text && !event.images?.length) || /^(?:[/!]|\${1,2}\s|->|=>)/.test(text)) return;
+      // OMP schedules an idle queue drain for explicit steering. Starting a
+      // second prompt here would supersede the grant and race that wake.
+      const content = event.images?.length ? [{ type: "text" as const, text: event.text }, ...event.images] : event.text;
+      await pi.sendUserMessage(content, { deliverAs: "steer", attribution: "user" });
+      return { handled: true };
+    }
+    if (event.source !== "extension" && consent && ctx.isIdle() &&
+        !/^\/swarm-(?:feed|board)(?:\s|$)|^\/swarm-roles$/.test(text) &&
+        (args === undefined || boardArgs(args) === undefined)) reset(ctx);
   });
 
   // Register only in main sessions rather than changing any child's tool list.
@@ -662,7 +811,7 @@ export default function swarm(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("swarm", {
-    description: "Recruit a team to research, review or implement a goal: /swarm <goal>",
+    description: "Recruit a team with /swarm <goal>, choose a run with /swarm board, or redirect it with /swarm steer <message>",
     handler: async (rawArgs, ctx) => {
       const headless = ctx.mode === "print" || ctx.mode === "json";
       const refuse = (message: string) => reportCommand(ctx, message, "error");
@@ -670,6 +819,21 @@ export default function swarm(pi: ExtensionAPI): void {
       if (fromBridge() || (headless && !explicitPrint(`/swarm ${rawArgs}`))) return refuse(OPT_IN);
       const direct = directCommand === rawArgs;
       directCommand = undefined;
+      const board = boardArgs(rawArgs);
+      if (board !== undefined) return boardCommand(board, ctx);
+      const steer = steerArgs(rawArgs);
+      if (steer !== undefined) {
+        if (!steer) return refuse("Usage: /swarm steer <message>");
+        if (!direct || headless) return refuse("Submit /swarm steer directly in the running OMP session.");
+        const ticket = currentConsent(ctx);
+        if (!ticket?.delivered || ticket.failed || ticket.activation.kind === "ratchet") {
+          return refuse("No active swarm to steer in this session.");
+        }
+        // Explicit delivery stays on the same queue, including during an
+        // async scheduling pause. Only message_start confirms receipt.
+        await pi.sendUserMessage(steer, { deliverAs: "steer", attribution: "user" });
+        return;
+      }
       const request = parseRequest(rawArgs);
       if (!request) return refuse(`Usage: ${usage}`);
       if (!headless && !direct) return refuse("Submit /swarm directly from the composer.");
@@ -736,31 +900,8 @@ export default function swarm(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("swarm-board", {
-    description: "Open a live Tern board, list runs or select by ID: /swarm-board [list | id]",
-    handler: async (rawArgs, ctx) => {
-      if (ctx.agent.kind !== "main") return reportCommand(ctx, MAIN_ONLY, "error");
-      const arg = rawArgs.trim();
-      try {
-        const activeId = consent?.sessionId === ctx.sessionManager.getSessionId() ? consent?.feed?.id : undefined;
-        let id = arg && arg !== "list" ? resolveRunId(arg) : activeId;
-        if (!id || arg === "list") {
-          const runs = liveBoards();
-          const labels = runs.map(run => run.label);
-          if (arg === "list" || (runs.length > 1 && !ctx.hasUI)) {
-            return reportCommand(ctx, labels.length ? labels.join("\n") : "No live swarms on this host.", "info");
-          }
-          if (runs.length > 1) {
-            const selected = await ctx.ui.select("Open Swarm Board", labels);
-            if (!selected) return;
-            id = runs.find(run => run.label === selected)?.id;
-          } else id = runs[0]?.id ?? lastFeed(ctx);
-        }
-        if (!id) return reportCommand(ctx, "No live swarms or saved board in this session. Use /swarm-board <id> to open a saved run.", "info");
-        await reportCommand(ctx, await openBoard(id), "info");
-      } catch (error) {
-        await reportCommand(ctx, error instanceof Error ? error.message : String(error), "error");
-      }
-    },
+    description: "Choose a live or saved Tern board: /swarm board [list | id]",
+    handler: boardCommand,
   });
 
   pi.registerCommand("swarm-feed", {

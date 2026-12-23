@@ -98,7 +98,7 @@ shot swarm-live-selected
 boardSmoke("a single valid live marker attaches directly and invalid or stale entries are ignored", () => {
 	playFixture(directory => {
 		const now = Math.floor(Date.now() / 1000);
-		const valid = { started: now - 120, expires: now + 120, mode: "research" };
+		const valid = { started: now - 120, expires: now + 120, mode: "research", pane: "751" };
 		const entries = [
 			["c3c3c3c3-0000-4000-8000-000000000003", JSON.stringify(valid)],
 			["dead0001-0000-4000-8000-000000000001", JSON.stringify({ ...valid, expires: now - 1 })],
@@ -118,9 +118,13 @@ boardSmoke("a single valid live marker attaches directly and invalid or stale en
 		writeFeed(directory, linked, [runEvent("Not a live swarm")]);
 		symlinkSync(`${orphan}.live`, join(directory, `${linked}.live`));
 		writeFeed(directory, closed, [{ ...runEvent("Already closed"), kind: "close", state: "complete" }]);
+		// Let the async host reply move focus from OMP to the new split
+		// before asking the harness to inspect the focused plugin.
 		return `running omp
 plugins run plugin.swarm.open
+wait 500
 plugins expect "Only active swarm"
+plugins expect "To steer, type in OMP pane 751."
 shot swarm-live-single
 `;
 	});

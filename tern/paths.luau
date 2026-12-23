@@ -29,8 +29,27 @@ local function feed(path)
 	return nil
 end
 
+local function live_marker(path, now)
+	-- The caller supplies a validated feed path. The bounded Tern read only
+	-- opens regular files and rejects final symlinks.
+	local read, bytes = pcall(tern.fs.read, path:sub(1, -7) .. ".live", 512)
+	if not read then return nil end
+	local parsed, marker = pcall(tern.json.decode, bytes)
+	if not parsed or type(marker) ~= "table" then return nil end
+	local started, expires, pane = marker.started, marker.expires, marker.pane
+	if type(started) ~= "number" or type(expires) ~= "number"
+		or not (started > 0 and started <= now and expires > now and expires <= now + 120)
+		or started % 1 ~= 0 or expires % 1 ~= 0
+		or (marker.mode ~= "research" and marker.mode ~= "adaptive")
+		or (pane ~= nil and (type(pane) ~= "string" or #pane > 20 or not pane:match("^%d+$"))) then
+		return nil
+	end
+	return marker
+end
+
 return {
 	directory = directory,
 	feed = feed,
+	live_marker = live_marker,
 	is_directory = function(path) return directory ~= nil and path_form(path) == directory end,
 }

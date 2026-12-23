@@ -1,3 +1,4 @@
+import type { UserMessage } from "@oh-my-pi/pi-ai";
 import type { ComposerDecoration, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { instructions, parseRequest, type Request } from "./request";
 
@@ -37,6 +38,12 @@ export function fromBridge(): boolean {
 
 export type Activation = { kind: "command" | "keyword" | "ratchet"; text: string };
 
+// OMP also uses steering for agent-to-agent IRC. Only a native operator
+// interjection continues the original grant; a follow-up starts a new turn.
+export function operatorSteer(message: UserMessage): boolean {
+  return message.steering === true && message.attribution === "user" && !message.synthetic;
+}
+
 export function delivered(ctx: ExtensionContext, activation: Activation): boolean {
   const branch = ctx.sessionManager.getBranch();
   for (let i = branch.length - 1; i >= 0; i--) {
@@ -45,6 +52,7 @@ export function delivered(ctx: ExtensionContext, activation: Activation): boolea
     if (entry?.type !== "message") continue;
     const message = entry.message;
     if (message.role !== "user" && !(activation.kind === "ratchet" && message.role === "developer")) continue;
+    if (activation.kind !== "ratchet" && message.role === "user" && operatorSteer(message)) continue;
     const first = typeof message.content === "string" ? message.content : message.content[0];
     const text = typeof first === "string" ? first : first?.type === "text" ? first.text : undefined;
     return activation.kind === "command" ? !!text?.startsWith(activation.text) : text === activation.text;

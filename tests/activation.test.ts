@@ -91,6 +91,29 @@ test("reset and later user messages revoke keyword consent even on the same bran
   expect(delivered(ctx, activation)).toBe(false);
 });
 
+test("only operator steers preserve an existing grant, never grant it or cross a branch boundary", () => {
+  const steer = { role: "user", content: "use comparable inputs", steering: true, attribution: "user" };
+  const message = (value: object) => ({ type: "message", message: value });
+  const entries: object[] = [];
+  const ctx = { sessionManager: { getBranch: () => entries } } as unknown as ExtensionContext;
+  for (const kind of ["keyword", "command"] as const) {
+    const activation = { kind, text: kind === "command" ? "Swarm · 00000000\n" : "swarm compare inputs" };
+    entries.splice(0, entries.length, message({ ...steer, content: activation.text }));
+    expect(delivered(ctx, activation)).toBe(false);
+    entries.unshift(message({ role: "user", content: activation.text }));
+    entries.push(message(steer), message({ ...steer, liveSteered: true }));
+    expect(delivered(ctx, activation)).toBe(true);
+    for (const boundary of [
+      { type: "reset_boundary" }, message({ ...steer, steering: false }),
+      message({ ...steer, attribution: "agent" }), message({ ...steer, synthetic: true }),
+    ]) {
+      entries.push(boundary, message(steer));
+      expect(delivered(ctx, activation)).toBe(false);
+      entries.splice(-2);
+    }
+  }
+});
+
 test("native goal gets the exact budget; rollback drops it only if it is still active and unchanged", async () => {
   const request = parseRequest("--goal --tokens=3000 --persistent --read-only review")!;
   type Action = { mode: "goal" } & ({ action: "enter"; objective: string; tokenBudget: number } | { action: "drop" });

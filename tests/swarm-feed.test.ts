@@ -18,18 +18,73 @@ async function inTempHome(source: string, withTern = false) {
       // Exercise the actual child viewer without requiring or mutating Tern.
       await Promise.all([
         writeFile(join(bin, "tern"), `#!/bin/sh
-if [ "$*" = 'plugin list --json' ]; then
-  exec cat "$HOME/tern-plugin-list"
-fi
-if [ "$1" = open ]; then
-  [ "$#" = 4 ] && [ "$2" = --split ] && [ "$3" = right ] && [ -n "$TERN_PANE" ] || exit 64
-  printf '%s\\n' "$4" >> "$HOME/opened-board"
+if [ "$1" = focus ]; then
+  [ "$#" = 2 ] || exit 64
+  printf '%s\\n' "$2" >> "$HOME/focused-panes"
   exit 0
 fi
-[ "$1" = split ] && [ "$2" = "$TERN_PANE" ] && [ "$3" = right ] && [ "$4" = --keep-open ] && [ "$5" = -- ] || exit 64
+[ "$1" = split ] && [ "$2" = "$TERN_PANE" ] && [ "$3" = right ] || exit 64
+if [ "$4" = --cwd ]; then
+  [ "$6" = -- ] || exit 64
+  shift 6
+  exec "$1" "$HOME/board-wrapper.js" "$@"
+fi
+[ "$4" = --keep-open ] && [ "$5" = -- ] || exit 64
 shift 5
 exec "$1" "$HOME/pane-wrapper.js" "$@"
 `, { mode: 0o700 }),
+        writeFile(join(home, "board-wrapper.js"), String.raw`
+import { writeFileSync, readFileSync, existsSync } from "node:fs";
+const app = process.argv.slice(2);
+const { HOME } = process.env;
+const reject = existsSync(HOME + "/reject-frame");
+const steering = existsSync(HOME + "/steer-fixture") ? JSON.parse(readFileSync(HOME + "/steer-fixture", "utf8")) : null;
+let buffer = "", query = false, frame = false, cursor = 0;
+const child = Bun.spawn(app, {
+  env: { ...process.env, TERM: "xterm-256color", TERN_TSP: existsSync(process.env.HOME + "/disable-tsp") ? "0" : "1" },
+  terminal: { cols: 120, rows: 42, data(terminal, bytes) {
+    buffer += Buffer.from(bytes).toString();
+    if (!query && buffer.includes("tsp;q;")) {
+      query = true;
+      terminal.write('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","cols":120,"features":["font","styles"],"credits":2}\x1b\\\x1b[?62;52;c');
+    }
+    const frames = /\x1b_tsp;f;([^\x1b]+)\x1b\\/g;
+    frames.lastIndex = cursor;
+    for (const match of buffer.matchAll(frames)) {
+      cursor = match.index + match[0].length;
+      const { sf, s } = JSON.parse(match[1]);
+      const event = reject ? { ev:"error", sf, s, msg:"bad frame", code:"invalid" } : { ev:"ack", sf, s };
+      terminal.write("\x1b_tsp;e;" + JSON.stringify(event) + "\x1b\\");
+      if (frame) continue;
+      frame = true;
+      writeFileSync(HOME + "/opened-board", buffer);
+      if (steering?.ending === "expired") {
+        const marker = JSON.parse(readFileSync(steering.marker, "utf8"));
+        writeFileSync(steering.marker, JSON.stringify({ ...marker, expires: 1 }));
+      }
+      if (!reject) {
+        if (steering?.ending === "search") terminal.write("?s\r");
+        else if (steering?.ending === "shortcut") terminal.write("s");
+        else if (steering) terminal.write("\x1b_tsp;e;" + JSON.stringify({
+          ev: "action", sf, id: "main.heading.steer", act: "steer",
+        }) + "\x1b\\");
+        terminal.write("\x03");
+      }
+    }
+  } },
+  signal: AbortSignal.timeout(7000),
+});
+const code = await child.exited;
+child.terminal.close();
+if (steering && code !== 0) {
+  console.error("Steering viewer exited with " + code, buffer.slice(-600));
+  process.exit(1);
+}
+if (!frame && !existsSync(process.env.HOME + "/disable-tsp")) {
+  console.error(buffer.slice(-600));
+  process.exit(1);
+}
+`),
         writeFile(join(home, "pane-wrapper.js"), `
 import { once } from "node:events";
 import { createConnection } from "node:net";
@@ -51,7 +106,7 @@ process.exitCode = await viewer.exited;
     const child = Bun.spawn([process.execPath, "-e", `
       import assert from "node:assert/strict";
       import { join } from "node:path";
-      import { createFeed, liveBoards, openBoard, resolveRunId, showFeed } from ${JSON.stringify(extension)};
+      import { availableBoards, createFeed, openBoard, resolveRunId, showFeed } from ${JSON.stringify(extension)};
       ${source}
     `], { env, stdout: "pipe", stderr: "pipe" });
     const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
@@ -65,7 +120,7 @@ test("discover concurrent runs before the first post, attach by short ID, and re
   await inTempHome(String.raw`
     import { chmodSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
     const dir = join(process.env.HOME, ".omp/agent/swarm");
-    const ids = () => liveBoards().map(run => run.id).sort();
+    const ids = () => availableBoards("live").map(run => run.id).sort();
     assert.deepEqual(ids(), []);
     const one = createFeed("research"), two = createFeed();
     const lease = id => join(dir, id + ".live");
@@ -73,11 +128,13 @@ test("discover concurrent runs before the first post, attach by short ID, and re
     const first = JSON.parse(readFileSync(lease(one.id), "utf8"));
     assert.equal(first.mode, "research");
     assert.deepEqual(ids(), [one.id, two.id].sort());
-    writeFileSync(join(process.env.HOME, "tern-plugin-list"), '{"plugins":[{"id":"swarm","status":"ready"}]}');
+    one.emit({ kind: "post", from: "Trace", round: 1, text: "Rendered report" });
     await openBoard(resolveRunId(one.id.slice(0, 8).toUpperCase()));
-    assert.equal(readFileSync(join(process.env.HOME, "opened-board"), "utf8"), path(one.id) + "\n");
+    const frame = readFileSync(join(process.env.HOME, "opened-board"), "utf8");
+    assert.ok(frame.includes(one.id.slice(0, 8)) && frame.includes("Rendered report"));
     one.close();
     assert.deepEqual(ids(), [two.id]);
+    assert.deepEqual(availableBoards("all").map(run => run.id), [two.id, one.id]);
     assert.equal(resolveRunId(one.id), one.id);
     assert.throws(() => resolveRunId("../test"), /Invalid swarm feed ID/);
     const collision = one.id.slice(0, -1) + (one.id.endsWith("0") ? "1" : "0");
@@ -86,9 +143,11 @@ test("discover concurrent runs before the first post, attach by short ID, and re
     symlinkSync(lease(two.id), lease(collision));
     chmodSync(path(two.id), 0o644);
     assert.deepEqual(ids(), []);
+    assert.ok(!availableBoards("all").some(run => run.id === two.id));
     chmodSync(path(two.id), 0o600);
     writeFileSync(lease(two.id), JSON.stringify({ ...first, expires: 1 }));
     assert.deepEqual(ids(), []);
+    assert.ok(availableBoards("all").every(run => !run.live));
     two.close();
   `, true);
 });
@@ -207,19 +266,13 @@ test("feed events stay isolated, private and safe to display", async () => {
   `);
 });
 
-test("Tern board opens only a private sidecar with a ready swarm plugin", async () => {
+test("board only opens private feeds and requires a native surface, never a raw file editor", async () => {
   await inTempHome(String.raw`
     import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
     const feed = createFeed();
     const dir = join(process.env.HOME, ".omp", "agent", "swarm");
     const path = join(dir, feed.id + ".swarm");
     const opened = join(process.env.HOME, "opened-board");
-    const plugins = join(process.env.HOME, "tern-plugin-list");
-    writeFileSync(plugins, '{"plugins":[{"id":"swarm-other","status":"ready"},{"id":"swarm","status":"failed"}]}');
-    await assert.rejects(openBoard(feed.id), /swarm plugin is not ready/);
-    writeFileSync(plugins, 'not JSON');
-    await assert.rejects(openBoard(feed.id), /valid plugin list/);
-    writeFileSync(plugins, '{"plugins":[{"id":"swarm","status":"ready"}]}');
     await assert.rejects(openBoard(path), /Invalid swarm feed ID/);
     await assert.rejects(openBoard(feed.id + "\n"), /Invalid swarm feed ID/);
     const absent = "00000000-0000-4000-8000-000000000000";
@@ -234,8 +287,47 @@ test("Tern board opens only a private sidecar with a ready swarm plugin", async 
     chmodSync(dir, 0o700);
     assert.equal(existsSync(opened), false);
     assert.match(await openBoard(feed.id), /^Opened swarm board /);
-    assert.equal(readFileSync(opened, "utf8"), path + "\n");
+    const surface = readFileSync(opened, "utf8");
+    assert.match(surface, /"role":"plugin.swarm.board"/);
+    assert.match(surface, /"mode":"screen"/);
+    writeFileSync(join(process.env.HOME, "reject-frame"), "");
+    await assert.rejects(openBoard(feed.id), /rejected/);
+    writeFileSync(join(process.env.HOME, "disable-tsp"), "");
+    await assert.rejects(openBoard(feed.id), /native surface/);
     feed.close();
+  `, true);
+});
+
+test.each(["click", "shortcut", "search", "expired", "archived"])("TSP board steering via %s only focuses a live run's owning pane", async (ending) => {
+  await inTempHome(String.raw`
+    import { existsSync, readFileSync, writeFileSync } from "node:fs";
+    const ending = ${JSON.stringify(ending)};
+    const home = process.env.HOME;
+    const viewerPane = process.env.TERN_PANE;
+    process.env.TERN_PANE = "31415";
+    const feed = createFeed();
+    process.env.TERN_PANE = viewerPane;
+    const marker = join(home, ".omp/agent/swarm", feed.id + ".live");
+    const log = join(home, "focused-panes");
+    writeFileSync(join(home, "steer-fixture"), JSON.stringify({ ending, marker }));
+    feed.emit({ kind: "post", from: "Worker", round: 1, text: "Searchable report" });
+    if (ending === "archived") {
+      const lease = readFileSync(marker);
+      feed.close();
+      // Even with a leftover marker, a closed run cannot be steered.
+      writeFileSync(marker, lease, { mode: 0o600 });
+    }
+    try {
+      // The fixture's split command waits for the viewer to exit.
+      await openBoard(feed.id);
+      const surface = readFileSync(join(home, "opened-board"), "utf8");
+      if (ending === "archived") assert.doesNotMatch(surface, /Steer in OMP/);
+      else assert.match(surface, /Steer in OMP/);
+      if (ending === "click" || ending === "shortcut") assert.equal(readFileSync(log, "utf8"), "31415\n");
+      else assert.equal(existsSync(log), false);
+    } finally {
+      feed.close();
+    }
   `, true);
 });
 

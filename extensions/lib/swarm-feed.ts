@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
-  renameSync, rmSync, unlinkSync, writeFileSync,
+  renameSync, rmSync, unlinkSync, writeFileSync, type Stats,
 } from "node:fs";
-import { homedir } from "node:os";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { mkdtemp } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { Event, TerminalState } from "./swarm-engine";
 import { sensitiveText } from "./swarm-safety";
@@ -199,6 +202,10 @@ function feedPath(id: string, extension: "log" | "swarm"): string {
   return resolve(homedir(), FEED_DIR, `${id}.${extension}`);
 }
 
+function privateFile(stat: Stats): boolean {
+  return stat.isFile() && (stat.mode & 0o077) === 0 && stat.uid === process.getuid!();
+}
+
 function openPrivateFeed(id: string, path: string): number {
   let fd: number;
   try {
@@ -210,8 +217,7 @@ function openPrivateFeed(id: string, path: string): number {
     throw error;
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid!()) {
+    if (!privateFile(fstatSync(fd))) {
       throw new Error("Swarm feed must be a private file owned by the current user");
     }
     return fd;
@@ -232,32 +238,51 @@ function runFiles() {
   }
 }
 
-export function liveBoards() {
-  const runs: { id: string; started: number; label: string }[] = [];
+function liveLease(id: string, now: number, buffer: Buffer) {
+  try {
+    const fd = openPrivateFeed(id, resolve(homedir(), FEED_DIR, `${id}.live`));
+    let n: number;
+    try { n = readSync(fd, buffer, 0, buffer.length, 0); } finally { closeSync(fd); }
+    if (n === buffer.length) return;
+    const { started, expires, mode, pane } = JSON.parse(buffer.toString("utf8", 0, n));
+    if (!Number.isSafeInteger(started) || started <= 0 || started > now || !Number.isSafeInteger(expires) ||
+        expires <= now || expires > now + 120 || (mode !== "adaptive" && mode !== "research") ||
+        (pane !== undefined && (typeof pane !== "string" || !/^\d{1,20}$/.test(pane)))) return;
+    return { started: started * 1000, mode, pane };
+  } catch {
+    // A missing or invalid lease never marks a saved board as live.
+  }
+}
+
+export function liveBoardPane(id: string): string | undefined {
+  if (id.length !== 36 || !FEED_ID.test(id)) return;
+  return liveLease(id, Math.floor(Date.now() / 1000), Buffer.allocUnsafe(513))?.pane;
+}
+
+export function availableBoards(scope: "live" | "all") {
+  const files = runFiles();
+  const leases = new Set(files.filter(name => name.endsWith(".live")));
+  const runs: { id: string; live: boolean; time: number; label: string }[] = [];
   const now = Math.floor(Date.now() / 1000);
   const buffer = Buffer.allocUnsafe(513);
-  for (const name of runFiles()) {
-    if (!name.endsWith(".live")) continue;
-    const id = name.slice(0, -5);
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" });
+  for (const name of files) {
+    if (!name.endsWith(".swarm")) continue;
+    const id = name.slice(0, -6);
     if (!FEED_ID.test(id)) continue;
-    try {
-      const fd = openPrivateFeed(id, resolve(homedir(), FEED_DIR, name));
-      let n: number;
-      try { n = readSync(fd, buffer, 0, buffer.length, 0); } finally { closeSync(fd); }
-      if (n === buffer.length) continue;
-      const { started, expires, mode, pane } = JSON.parse(buffer.toString("utf8", 0, n));
-      if (!Number.isSafeInteger(started) || started <= 0 || started > now || !Number.isSafeInteger(expires) ||
-          expires <= now || expires > now + 120 || (mode !== "adaptive" && mode !== "research") ||
-          (pane !== undefined && (typeof pane !== "string" || !/^\d{1,20}$/.test(pane)))) continue;
-      closeSync(openPrivateFeed(id, feedPath(id, "swarm")));
-      const origin = pane === process.env.TERN_PANE && pane ? " · this pane" : "";
-      const label = `${id} · ${mode} · ${new Date(started * 1000).toLocaleTimeString()}${origin}`;
-      runs.push({ id, started, label });
-    } catch {
-      // Concurrent close, invalid lease or unsafe file: never offer it.
-    }
+    const lease = leases.has(`${id}.live`) ? liveLease(id, now, buffer) : undefined;
+    if (!lease && scope === "live") continue;
+    // Do not read transcripts to populate the picker. openBoard rechecks
+    // the chosen file descriptor after the user has made a selection.
+    const stat = lstatSync(feedPath(id, "swarm"), { throwIfNoEntry: false });
+    if (!stat || !privateFile(stat) || !(stat.mode & 0o400)) continue;
+    const time = lease?.started ?? stat.mtimeMs;
+    const origin = lease?.pane && lease.pane === process.env.TERN_PANE ? " · this pane" : "";
+    const status = lease ? `Live · ${lease.mode}${origin}` : "Saved";
+    const label = `${status} · ${date.format(time)} · ${id}`;
+    runs.push({ id, live: !!lease, time, label });
   }
-  return runs.sort((a, b) => b.started - a.started || a.id.localeCompare(b.id));
+  return runs.sort((a, b) => Number(b.live) - Number(a.live) || b.time - a.time || a.id.localeCompare(b.id));
 }
 
 export function resolveRunId(input: string): string {
@@ -301,34 +326,53 @@ export async function showFeed(id: string, split: boolean): Promise<string> {
   return `Opened swarm feed ${id} in a Tern split.`;
 }
 
-export async function openBoard(id: string): Promise<string> {
-  const path = feedPath(id, "swarm");
-  if (!process.env.TERN_PANE) throw new Error("A Tern pane is required to open the swarm board");
-  const tern = Bun.which("tern");
-  if (!tern) throw new Error("Tern CLI is unavailable; use the text swarm feed instead");
-  const listing = Bun.spawn([tern, "plugin", "list", "--json"], {
-    stdin: "ignore", stdout: "pipe", stderr: "pipe",
-  });
-  const [listCode, stdout, listError] = await Promise.all([listing.exited, listing.stdout.text(), listing.stderr.text()]);
-  if (listCode !== 0) {
-    throw new Error(`Could not check Tern plugins (exit ${listCode})${listError ? `: ${display(listError).slice(0, 500)}` : ""}`);
-  }
-  let result: { plugins?: unknown } | null;
-  try {
-    result = JSON.parse(stdout);
-  } catch {
-    throw new Error("Tern did not return a valid plugin list");
-  }
-  if (!Array.isArray(result?.plugins)) throw new Error("Tern did not return a valid plugin list");
-  if (!result.plugins.some(plugin => plugin?.id === "swarm" && plugin.status === "ready")) {
-    throw new Error("Tern's swarm plugin is not ready; install or enable it, or use the text swarm feed instead");
-  }
+export function openBoardFile(id: string): number {
+  return openPrivateFeed(id, feedPath(id, "swarm"));
+}
 
-  closeSync(openPrivateFeed(id, path));
-  const child = Bun.spawn([tern, "open", "--split", "right", path], {
-    stdin: "ignore", stdout: "ignore", stderr: "pipe",
+// `tern open` can bypass window plugins on a remote daemon and display
+// the feed as editable JSON. Launch the board in the target PTY instead.
+export async function openBoard(id: string): Promise<string> {
+  const pane = process.env.TERN_PANE;
+  if (!pane) throw new Error("A Tern pane is required to open the swarm board");
+  closeSync(openBoardFile(id));
+  const tern = Bun.which("tern");
+  const bun = Bun.which("bun");
+  if (!tern || !bun) throw new Error("Tern and Bun are required to open the swarm board");
+  const app = resolve(import.meta.dir, "../../tern/surface.ts");
+  if (!await Bun.file(app).exists()) throw new Error("Missing Swarm Board application. Reinstall the OMP plugin.");
+  // A successful split only means the daemon accepted the launch. Wait
+  // for this specific viewer to negotiate TSP and render its first frame.
+  const dir = await mkdtemp(join(tmpdir(), "swarm-"));
+  const socket = join(dir, "ready");
+  const ready = Promise.withResolvers<string>();
+  const server = createServer(client => {
+    client.setEncoding("utf8");
+    let reply = "";
+    client.on("data", chunk => { reply += chunk; });
+    client.on("end", () => ready.resolve(reply));
+    client.on("error", () => ready.resolve("Board connection lost."));
   });
-  const [code, stderr] = await Promise.all([child.exited, child.stderr.text()]);
-  if (code !== 0) throw new Error(`Could not open Tern swarm board (exit ${code})${stderr ? `: ${display(stderr).slice(0, 500)}` : ""}`);
-  return `Opened swarm board ${id} in a Tern split.`;
+  try {
+    const listening = once(server, "listening");
+    server.listen(socket);
+    await listening;
+    const child = Bun.spawn([tern, "split", pane, "right", "--cwd", dirname(app), "--",
+      bun, "--no-env-file", "--install=fallback", app, id, socket], {
+      stdin: "ignore", stdout: "ignore", stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+    if (code !== 0) throw new Error(`Could not open Tern swarm board (exit ${code}): ${display(stderr).slice(0, 500)}`);
+    const timer = setTimeout(() => ready.resolve("No response from the board. Check Bun and the Tern pane."), 15000);
+    try {
+      const reply = await ready.promise;
+      if (reply !== "ready") throw new Error(display(reply) || "Swarm Board closed during startup.");
+    } finally {
+      clearTimeout(timer);
+    }
+    return `Opened swarm board ${id} in a Tern split.`;
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

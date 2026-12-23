@@ -177,6 +177,10 @@ test("native swarm activation enforces operator options, checks both providers, 
     expect(noFeed.err).toContain("No swarm feed in this session.");
     expect(jsonError.err).toContain("Invalid swarm feed ID");
     expect(listed.out).toContain("No live swarms");
+    const choices = await run(["/swarm board"]);
+    expect(choices.out).toContain(feedId!);
+    expect(choices.out).toContain("Saved");
+    expect((await run([`/swarm board ${short}`])).err).toContain("A Tern pane is required");
     expect(saved.err).toContain("A Tern pane is required");
     for (const { out } of [jsonPreview, jsonError]) {
       for (const line of out.split("\n").filter(Boolean)) JSON.parse(line);

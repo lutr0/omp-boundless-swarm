@@ -3,7 +3,11 @@
   "version": "0.3.0",
   "description": "Boundless research, isolated coding teams and live Tern boards for Oh My Pi",
   "type": "module",
-  "files": ["extensions", "agents", "README.md"],
+  "files": ["extensions", "agents", "tern", "README.md"],
+  "dependencies": {
+    "@stencil-hq/tern": "1.0.2",
+    "luau-web": "1.5.1"
+  },
   "omp": { "extensions": ["./extensions/swarm.ts"] },
   "scripts": { "test": "bun test tests" }
 }

@@ -6,8 +6,18 @@ import { join, resolve } from "node:path";
 const cases = {
   branch: "only explicit resume reads the newest checkpoint on the current branch",
   rejectedGoal: "a rejected goal leaves the last saved feed selected",
+  boards: "board picker offers live and saved swarms without replacing the current turn",
   continuation: "command tools remain available during native continuation and close on final end",
   steering: "reusing a displayed run header in a steered user prompt cannot inherit the original grant",
+  earlySteering: "keyword steers before the first dispatch appear once each on its eventual board",
+  liveSteering: "native user steering preserves the live swarm and its running worker batches",
+  autoInput: "plain input during an async pause steers the same workers, preserving attachments",
+  autoRecovery: "failed batches trigger one native recovery aside, not a repeated stop loop",
+  autoReview: "a recovered scout failure cannot suppress a required reviewer wave",
+  autoStop: "unmet delegation gets one chance, never after an operator stop or an interruption",
+  settledStop: "settled work cannot start another quality pass after an operator stop",
+  explicitSteering: "the steer command queues user steering during a native pause and refuses without a live ticket",
+  supersession: "an unflagged user message cancels only the superseded swarm's jobs",
   history: "malformed or sensitive checkpoint history is not returned",
   duplicate: "a blocked assessment is saved without replacing it on a duplicate save",
   sources: "source IDs from another wave or absent from the ledger cannot be saved",
@@ -52,8 +62,12 @@ for (const [key, name] of Object.entries(cases)) {
 function fixture(output: string): string {
   return `
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import swarm from "../../extensions/swarm.ts";
+import { gateway, modelIds } from "../../extensions/lib/boundless-models.ts";
 import { installCheckpoints, lastCheckpoint } from "../../extensions/lib/checkpoints.ts";
+import { availableBoards } from "../../extensions/lib/swarm-feed.ts";
 
 const checkpoint = { feedId: "fixture-feed", wave: 1, verdict: "retained",
   incumbent: "Keep the exact count.", alternative: "Approximate the count.",
@@ -74,14 +88,27 @@ function host(install, branch = [], siblings = [], continuing = false) {
   const tools = new Map();
   const notices = [];
   const prompts = [];
+  const queuedSteers = [];
+  const asides = [];
   const reads = [];
   const ctx = {
     mode: "tui", hasUI: true, agent: { kind: "main" }, isIdle: () => true,
+    hasPendingMessages: () => false,
     ui: { notify: message => notices.push(message), setStatus() {} },
     sessionManager: { getBranch: () => branch, getEntries: () => [...branch, ...siblings], getSessionId: () => "fixture-session" },
   };
   const dispatch = async (name, event) => {
-    for (const hook of hooks.get(name) ?? []) await hook(event, ctx);
+    let result;
+    for (const hook of hooks.get(name) ?? []) {
+      const value = await hook({ type: name, ...event }, ctx);
+      if (value?.block) return value;
+      if (value !== undefined) result = value;
+    }
+    return result;
+  };
+  const deliver = async message => {
+    await dispatch("message_start", { message });
+    branch.push({ type: "message", message });
   };
   const call = action => tools.get("swarm_checkpoint").execute("fixture-call", { action }, undefined, undefined, ctx);
   install({
@@ -90,20 +117,28 @@ function host(install, branch = [], siblings = [], continuing = false) {
     registerTool(tool) { tools.set(tool.name, tool); },
     getActiveTools: () => [...tools.keys()],
     appendEntry(customType, data) { branch.push(JSON.parse(JSON.stringify({ type: "custom", customType, data }))); },
-    async sendUserMessage(content) {
+    sendMessage(message, options) { asides.push({ message, options }); },
+    async sendUserMessage(content, options) {
+      if (options?.deliverAs === "steer") {
+        queuedSteers.push({ content, options });
+        return;
+      }
       prompts.push(content);
       await dispatch("before_agent_start", { reason: "prompt", prompt: content });
-      await dispatch("message_start", { message: { role: "user", content } });
-      branch.push({ type: "message", message: { role: "user", content } });
+      await deliver({ role: "user", content });
       if (continuing) await dispatch("agent_end", { willContinue: true });
       try { reads.push(await call(read)); }
       catch (error) { reads.push(error); }
     },
   });
   return {
-    ctx, notices, prompts, reads, call, dispatch, start: () => dispatch("session_start", {}),
+    ctx, notices, prompts, queuedSteers, asides, reads, call, dispatch, deliver, start: () => dispatch("session_start", {}),
+    async deliverSteer() {
+      const { content, options } = queuedSteers.shift();
+      await deliver(userMessage(content, { steering: true, attribution: options.attribution }));
+    },
     end: () => dispatch("agent_end", { willContinue: false }),
-    work: () => tools.get("swarm_work").execute("index", {}, undefined, undefined, ctx),
+    work: (includeSettled = false) => tools.get("swarm_work").execute("index", { includeSettled }, undefined, undefined, ctx),
     async command(args) {
       await dispatch("input", { source: "interactive", text: "/swarm " + args });
       await commands.get("swarm").handler(args, ctx);
@@ -117,7 +152,118 @@ function wave(branch = [], waveNumber = 1, sources = [["S1", "spec.md:7"]], degr
   return host(pi => installCheckpoints(pi, () => ticket), branch);
 }
 
+const steerReceipt = "Operator steer received by coordinator";
+const userMessage = (text, metadata = {}) => ({
+  role: "user", content: [{ type: "text", text }], timestamp: Date.now(), attribution: "user", ...metadata,
+});
+
+async function runningSwarm(earlySteers = [], command = "compare counts") {
+  const branch = [];
+  const session = host(swarm, branch, [], true);
+  const cancelled = [];
+  const unrelated = { id: "unrelated-job", type: "task", agentId: "Outside", status: "running" };
+  const snapshot = { running: [unrelated], recent: [] };
+  const model = { id: modelIds.deepseek, provider: "boundless", api: "openai-completions", baseUrl: gateway };
+  Object.assign(session.ctx, {
+    models: { list: () => [model] },
+    getAsyncJobSnapshot: () => snapshot,
+    cancelAsyncJob: id => cancelled.push(id),
+    setInterval: () => 1,
+    clearTimer() {},
+  });
+  await session.start();
+  const feedIds = () => branch.filter(item => item.customType === "omp-boundless-swarm.feed").map(item => item.data.feedId);
+  if (earlySteers.length) {
+    const prompt = "swarm compare counts";
+    await session.dispatch("input", { source: "interactive", text: prompt });
+    await session.dispatch("before_agent_start", { reason: "prompt", prompt });
+    await session.deliver(userMessage(prompt));
+    session.ctx.isIdle = () => false;
+    for (const text of earlySteers) {
+      await session.dispatch("input", { source: "interactive", text });
+      await session.deliver(userMessage(text, { steering: true }));
+    }
+    assert.deepEqual(feedIds(), []);
+  } else {
+    await session.command(command);
+    session.ctx.isIdle = () => false;
+    assert.equal(feedIds().length, 1);
+  }
+
+  async function batch(toolCallId, agent, names) {
+    const tasks = names.map(name => ({ agent, name, task: "Compare sample counts." }));
+    const call = { toolName: "task", toolCallId };
+    const admission = await session.dispatch("tool_call", { ...call, input: { tasks } });
+    assert.ok(!admission?.block, admission?.reason);
+    for (const itemIndex of tasks.keys()) {
+      const spawn = await session.dispatch("before_subagent_spawn", { agent, parentToolCallId: toolCallId, itemIndex });
+      assert.ok(spawn?.model?.length, spawn?.reason);
+    }
+    const jobs = names.map(agentId => ({ id: "job-" + agentId, type: "task", agentId, status: "running" }));
+    snapshot.running.push(...jobs);
+    const jobIds = jobs.map(job => job.id);
+    const progress = names.map(id => ({ id, agent, status: "running" }));
+    const details = { progress, async: { jobId: jobIds[0], jobIds, state: "running" } };
+    await session.dispatch("tool_execution_update", { ...call, partialResult: { content: [], details } });
+    await session.dispatch("tool_result", { ...call, isError: false, content: [], details });
+    return { state: "active", expected: names.length, assigned: names,
+      workers: names.map(name => ({ name, role: agent, state: "running" })) };
+  }
+
+  const initial = [
+    await batch("project", "swarm-project", ["Count", "Bounds", "Samples"]),
+    await batch("web", "swarm-web", ["Standards", "PriorArt"]),
+  ];
+  const [id] = feedIds();
+  const isLive = () => availableBoards("live").some(run => run.id === id);
+  const feed = extension => Bun.file(join(homedir(), ".omp", "agent", "swarm", id + "." + extension)).text();
+  const events = async () => (await feed("swarm")).trimEnd().split("\\n").map(line => JSON.parse(line));
+  assert.ok(isLive(), "dispatch must have a live board");
+  const index = async includeSettled => JSON.parse((await session.work(includeSettled)).content[0].text);
+  assert.deepEqual(await index(), initial);
+  return {
+    session, id, feedIds, isLive, events, feed, batch, index, initial, cancelled,
+    ownedJobIds: snapshot.running.filter(job => job !== unrelated).map(job => job.id),
+    settle(failed) {
+      snapshot.recent.push(...snapshot.running.map(job => ({ ...job, status: job.agentId === failed ? "failed" : "completed" })));
+      snapshot.running = [];
+    },
+  };
+}
+
 const scenarios = {
+  async boards() {
+    const branch = [];
+    const session = host(swarm, branch, [], true);
+    await session.start();
+    await session.command("compare counts");
+    const active = branch.find(item => item.customType === "omp-boundless-swarm.feed").data.feedId;
+    const { createFeed } = await import("../../extensions/lib/swarm-feed.ts");
+    const saved = createFeed();
+    saved.close();
+    const other = createFeed("research");
+    let choices = [];
+    session.ctx.ui.select = async (_title, labels) => { choices = labels; };
+    await session.command("board");
+    assert.ok(choices.some(label => label.includes(active) && label.includes("Live")));
+    assert.ok(choices.some(label => label.includes(other.id) && label.includes("research")));
+    assert.ok(choices.some(label => label.includes(saved.id) && label.includes("Saved")));
+    assert.ok(!session.notices.some(message => message.includes("Tern pane")));
+    await session.work();
+    session.ctx.ui.select = async (_title, labels) => labels.find(label => label.includes(saved.id));
+    await session.command("board");
+    assert.match(session.notices.at(-1), /A Tern pane is required/);
+    assert.equal(session.prompts.length, 1);
+    await session.work();
+    other.close();
+    await session.end();
+    await session.command("board 12345678-1234-4123-b123-12345678901g");
+    assert.match(session.notices.at(-1), /Invalid swarm feed ID/);
+    assert.equal(session.prompts.length, 1);
+    await session.command("board layout has incorrect spacing");
+    assert.ok(session.prompts.at(-1).endsWith("board layout has incorrect spacing"));
+    await session.end();
+  },
   async rejectedGoal() {
     const branch = [];
     const session = host(swarm, branch);
@@ -139,6 +285,205 @@ const scenarios = {
     await session.dispatch("input", { source: "interactive", text: "/swarm-board list" });
     await session.work();
     await session.dispatch("before_agent_start", { reason: "prompt", prompt });
+    await assert.rejects(session.work(), /Use .*swarm/);
+  },
+  async earlySteering() {
+    const changes = ["Compare weights first.", "Check scaling as well."];
+    const run = await runningSwarm(changes);
+    assert.deepEqual(run.feedIds(), [run.id]);
+    assert.equal((await run.events()).filter(event => event.text === steerReceipt).length, changes.length);
+    const board = await run.feed("swarm");
+    for (const text of changes) assert.ok(!board.includes(text));
+    run.settle();
+    await run.session.dispatch("session_shutdown", {});
+  },
+  async liveSteering() {
+    const run = await runningSwarm();
+    const { session, index } = run;
+    const text = "Prioritize the empty sample before comparing the totals.";
+    await session.dispatch("input", { source: "interactive", text });
+    assert.deepEqual(await index(), run.initial);
+    await session.deliver(userMessage(text, { steering: true }));
+    assert.deepEqual(run.cancelled, []);
+    assert.deepEqual(await index(), run.initial);
+    assert.deepEqual(run.feedIds(), [run.id]);
+    assert.ok(run.isLive());
+    const receipts = (await run.events()).filter(event => event.text === steerReceipt);
+    assert.deepEqual(receipts.map(({ kind, from, round, state }) => ({ kind, from, round, state })),
+      [{ kind: "state", from: "Swarm", round: 0, state: "running" }]);
+
+    const followUp = await run.batch("follow-up", "swarm-project", ["EmptySample"]);
+    await session.dispatch("turn_end", { message: { role: "assistant", stopReason: "toolUse" }, toolResults: [{ toolName: "task" }] });
+    const active = [...run.initial, followUp];
+    assert.deepEqual(await index(), active);
+    run.settle();
+    assert.deepEqual(await index(), []);
+    assert.deepEqual(await index(true), active.map(batch => ({
+      ...batch, state: "settled", workers: batch.workers.map(worker => ({ ...worker, state: "complete" })),
+    })));
+
+    const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
+    const review = await session.dispatch("session_stop", stop);
+    assert.equal(review?.continue, true);
+    await session.dispatch("agent_end", { willContinue: true });
+    await session.dispatch("before_agent_start", { reason: "prompt", prompt: review.additionalContext });
+    assert.equal(await session.dispatch("session_stop", stop), undefined);
+    await session.end();
+
+    const close = (await run.events()).at(-1);
+    assert.equal(close.kind, "close");
+    assert.equal(close.state, "complete");
+    assert.match(close.text, /3 native batches settled/);
+    assert.ok(!run.isLive());
+    assert.deepEqual(run.cancelled, []);
+    assert.ok(!(await run.feed("swarm")).includes(text), "raw steer leaked into the board");
+    assert.ok(!(await run.feed("log")).includes(text), "raw steer leaked into the log");
+    await assert.rejects(session.work(), /Use .*swarm/);
+  },
+  async autoInput() {
+    const run = await runningSwarm();
+    const { session } = run;
+    session.ctx.isIdle = () => true;
+    const text = "Focus the swarm on the lower bound.";
+    const image = { type: "image", mimeType: "image/png", data: "aGVsbG8=" };
+    assert.equal(await session.dispatch("input", { source: "extension", text }), undefined);
+    for (const command of ["/help", "!pwd", "$ print(42)", "-> after settlement", "=> later"]) {
+      assert.equal(await session.dispatch("input", { source: "interactive", text: command }), undefined);
+    }
+    assert.deepEqual(run.cancelled, []);
+    assert.equal(session.queuedSteers.length, 0);
+    assert.deepEqual(await session.dispatch("input", { source: "interactive", text, images: [image] }), { handled: true });
+    assert.deepEqual(session.queuedSteers.shift(), { content: [{ type: "text", text }, image], options: { deliverAs: "steer", attribution: "user" } });
+    assert.deepEqual(await session.dispatch("input", { source: "interactive", text }), { handled: true });
+    session.ctx.isIdle = () => false;
+    await session.deliverSteer();
+    assert.equal(session.asides.length, 1);
+    const [{ message, options }] = session.asides;
+    assert.equal(options.deliverAs, "aside");
+    assert.ok(message.content.includes("Bounds (swarm-project)") && message.content.includes("Standards (swarm-web)"));
+    assert.ok(!message.content.includes("Outside") && !message.content.includes(text));
+    assert.deepEqual(await run.index(), run.initial);
+    assert.deepEqual(run.feedIds(), [run.id]);
+    assert.deepEqual(run.cancelled, []);
+    run.settle();
+    await session.end();
+    session.ctx.isIdle = () => true;
+    assert.equal(await session.dispatch("input", { source: "interactive", text: "a new prompt" }), undefined);
+    assert.deepEqual(session.queuedSteers, []);
+  },
+  async autoRecovery() {
+    const run = await runningSwarm();
+    const { session } = run;
+    run.settle("Count");
+    await run.index();
+    const step = { message: { role: "assistant", stopReason: "toolUse" }, toolResults: [{ toolName: "read" }] };
+    await session.dispatch("turn_end", step);
+    await session.dispatch("turn_end", step);
+    assert.equal(session.asides.length, 1);
+    assert.match(session.asides[0].message.content, /failed or is unconfirmed/);
+    assert.equal(session.asides[0].options.deliverAs, "aside");
+    const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
+    assert.doesNotMatch((await session.dispatch("session_stop", stop))?.additionalContext ?? "", /Swarm auto-steer/);
+    await session.end();
+    const events = await run.events();
+    assert.equal(events.filter(event => event.text?.startsWith("Auto-steer")).length, 1);
+    assert.equal(events.at(-1).state, "failed");
+  },
+  async autoReview() {
+    const run = await runningSwarm([], "--agents=3 compare counts");
+    const { session } = run;
+    run.settle("Bounds");
+    const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
+    assert.match((await session.dispatch("session_stop", stop)).additionalContext, /failed or is unconfirmed/);
+    await run.batch("replacement", "swarm-project", ["Edge"]);
+    run.settle();
+    assert.match((await session.dispatch("session_stop", stop)).additionalContext, /3 reviewers/);
+    assert.equal(await session.dispatch("session_stop", stop), undefined);
+    assert.equal((await run.events()).filter(event => event.text?.startsWith("Auto-steer")).length, 2);
+    await session.end();
+  },
+  async settledStop() {
+    const run = await runningSwarm();
+    const { session } = run;
+    run.settle();
+    assert.deepEqual(await run.index(), []);
+    await session.deliver(userMessage("Please stop.", { steering: true }));
+    await session.dispatch("turn_end", {
+      message: { role: "assistant", stopReason: "toolUse" }, toolResults: [{ toolName: "swarm_work" }, { toolName: "todo" }],
+    });
+    const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
+    assert.equal(await session.dispatch("session_stop", stop), undefined);
+    await session.end();
+    const events = await run.events();
+    assert.ok(!events.some(event => event.state === "review"));
+    assert.match(events.at(-1).text, /2 native batches settled/);
+    assert.ok(!run.isLive());
+  },
+  async autoStop() {
+    for (const scenario of ["missing", "stop", "interrupted"]) {
+      const session = host(swarm, [], [], true);
+      await session.start();
+      await session.command("--agents=4 compare counts");
+      session.ctx.isIdle = () => false;
+      const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
+      if (scenario === "stop") await session.deliver(userMessage("Please stop.", { steering: true }));
+      if (scenario === "interrupted") stop.signal = AbortSignal.abort();
+      const result = await session.dispatch("session_stop", stop);
+      if (scenario === "missing") {
+        assert.equal(result?.continue, true);
+        assert.match(result.additionalContext, /4 reviewers/);
+        assert.equal(await session.dispatch("session_stop", stop), undefined);
+      } else assert.equal(result, undefined);
+      await session.end();
+    }
+  },
+  async explicitSteering() {
+    const run = await runningSwarm();
+    const { session, index } = run;
+    const text = "Check the smallest sample once the other jobs report.";
+    session.ctx.isIdle = () => true;
+    await session.command("steer " + text);
+    assert.deepEqual(session.queuedSteers, [{ content: text, options: { deliverAs: "steer", attribution: "user" } }]);
+    assert.equal(session.prompts.length, 1);
+    assert.deepEqual(await index(), run.initial);
+    assert.ok(!(await run.events()).some(event => event.text === steerReceipt));
+
+    session.ctx.isIdle = () => false;
+    await session.deliverSteer();
+    assert.deepEqual(await index(), run.initial);
+    assert.deepEqual(run.feedIds(), [run.id]);
+    assert.deepEqual(run.cancelled, []);
+    assert.ok(run.isLive());
+    assert.ok((await run.events()).some(event => event.text === steerReceipt));
+    run.settle();
+    await session.end();
+    assert.ok(!(await run.feed("swarm")).includes(text), "explicit steer leaked into the board");
+    assert.ok(!(await run.feed("log")).includes(text), "explicit steer leaked into the log");
+
+    session.ctx.isIdle = () => true;
+    const notices = session.notices.length;
+    await session.command("steer " + text);
+    assert.equal(session.queuedSteers.length, 0);
+    assert.equal(session.prompts.length, 1);
+    assert.deepEqual(run.feedIds(), [run.id]);
+    assert.equal(session.notices.length, notices + 1);
+    assert.match(session.notices.at(-1), /swarm/i);
+  },
+  async supersession() {
+    const run = await runningSwarm();
+    const { session, index } = run;
+    const text = "Start a different comparison.";
+    await session.dispatch("input", { source: "interactive", text });
+    assert.deepEqual(await index(), run.initial);
+    assert.deepEqual(run.cancelled, []);
+    await session.deliver(userMessage(text));
+    assert.deepEqual([...run.cancelled].sort(), [...run.ownedJobIds].sort());
+    assert.ok(!run.isLive());
+    const events = await run.events();
+    assert.ok(!events.some(event => event.text === steerReceipt));
+    const close = events.at(-1);
+    assert.equal(close.kind, "close");
+    assert.equal(close.state, "cancelled");
     await assert.rejects(session.work(), /Use .*swarm/);
   },
   async continuation() {
