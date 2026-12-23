@@ -186,6 +186,7 @@ test("a failed second turn names the unanswered assignment, not the recipient's 
     async route() { throw new Error("No public posts"); },
     emit() {},
   }, new AbortController().signal);
+  expect(summary).toContain("2/2 handoffs delivered · 1/2 with a round-2 post");
   expect(summary).toContain("Ada → Bo: delivered; no round-2 response");
   expect(summary).toContain("Bo → Ada: delivered; peer posted in round 2");
 });

@@ -470,6 +470,7 @@ test("compact research dispatch fans out 13 questions into 52 reviewers with loc
     const board = (await readdir(feeds)).find(file => file.endsWith(".swarm"))!;
     const events = (await Bun.file(join(feeds, board)).text()).trim().split("\n").map(line => JSON.parse(line));
     expect(events.filter(row => row.state === "queued" && row.role === "dreamer")).toHaveLength(13);
+    expect(events.some(row => row.text === "Wave 1: 52/52 opening posts · 26 reviewers posted after peer input · 26/26 handoffs delivered · 26/26 with a round-2 post")).toBe(true);
     expect(events.at(-1)).toMatchObject({ kind: "close", state: "complete" });
   } finally {
     server.stop(true);

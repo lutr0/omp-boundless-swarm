@@ -4,6 +4,7 @@ import { hasKey, lookupKey, waitOrAbort } from "./swarm-auth";
 import { WorkerFailure, type Member, type Worker } from "./swarm-engine";
 import { sensitiveText } from "./swarm-safety";
 import { canonical, gateway, modelIds } from "./boundless-models";
+import type { WaveAdmission } from "./admission";
 
 const completionsUrl = `${gateway}/chat/completions`;
 const startupMs = 10_000;
@@ -47,18 +48,19 @@ function preparePayload(payload: unknown, modelId: string): void {
 }
 
 export async function completeBoundless(
-  model: Model, context: Context, key: string, signal: AbortSignal,
+  model: Model, context: Context, key: string, signal: AbortSignal, admission?: WaveAdmission,
 ) {
   signal.throwIfAborted();
-  const reply = await waitOrAbort(completeSimple(model, context, {
+  const perform = (transport: typeof boundlessFetch) => completeSimple(model, context, {
     apiKey: key,
     signal,
     disableReasoning: true,
     toolChoice: "none",
     cacheRetention: "none",
-    fetch: boundlessFetch,
+    fetch: transport,
     onPayload: payload => preparePayload(payload, model.id),
-  }), signal);
+  });
+  const reply = await waitOrAbort(admission ? admission.run(boundlessFetch, signal, perform) : perform(boundlessFetch), signal);
   signal.throwIfAborted();
   return reply;
 }
@@ -87,6 +89,7 @@ function refusalKind(text: string): Refusal | undefined {
 
 export async function openWorker(
   ctx: ExtensionContext, member: Member, key: string, signal: AbortSignal, onReassign?: (model: string) => void,
+  admission?: WaveAdmission,
 ): Promise<Worker> {
   if (signal.aborted) throw new Error("Swarm worker startup cancelled.");
   let model = resolveWorker(ctx, member.model);
@@ -152,7 +155,7 @@ export async function openWorker(
         for (;;) {
           let reply;
           try {
-            reply = await completeBoundless(model, context, key, request);
+            reply = await completeBoundless(model, context, key, request, admission);
           } catch {
             if (request.aborted) throw new Error("Swarm worker turn cancelled.");
             throw new WorkerFailure(`Boundless inference failed. (${model.id})`);
@@ -163,7 +166,7 @@ export async function openWorker(
           let refusal: Refusal | undefined;
           let text = "";
           if (reply.stopReason === "error" || reply.stopReason === "aborted" || reply.errorMessage || reply.errorClassificationMessage) {
-            error = "Boundless inference failed.";
+            error = reply.errorStatus === 429 ? "Boundless inference failed: provider throttled the request (HTTP 429)." : "Boundless inference failed.";
           } else if (reply.stopReason === "length") error = "Boundless returned an incomplete response (output limit reached).";
           else if (reply.stopReason === "toolUse") error = unexpectedTool;
           else {

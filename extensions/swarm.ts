@@ -18,6 +18,7 @@ import { installSwarmSafety } from "./lib/swarm-safety";
 import { boundlessKey, openWorker, resolveWorker } from "./lib/swarm-worker";
 import { Investigation } from "./lib/research";
 import { expandTracks } from "./lib/tracks";
+import { WaveAdmission } from "./lib/admission";
 import { followThrough, instructions, parseRequest, usage, type Request } from "./lib/request";
 import { installScouts } from "./lib/scouts";
 import { advisorProfile, describeRoles, discussionRoles, initializeRoles, loadRoles } from "./lib/roles";
@@ -868,31 +869,26 @@ export default function swarm(pi: ExtensionAPI): void {
           engineStarted = true;
           const before = ticket.observations.size;
           const gaps = new Set<string>();
-          const openings = new Set<string>();
-          const replies = new Set<string>();
+          const admission = new WaveAdmission();
           const summary = await runSwarm({ ...discussion, members }, {
             open: member => openWorker(ctx, member, workerKey, runSignal, pinned.has(member.name) ? undefined : model => {
               member.model = model;
               emit({ kind: "state", from: member.name, round: 0, role: member.role, model, state: "running",
                 text: `Reassigned after refusal · ${model}` });
-            }),
+            }, admission),
+            coverage: text => emit({ kind: "state", from: "Swarm", state: "review", round: 0, text: `Wave ${wave}: ${text}` }),
             directedOnly: decision.directedOnly,
             route: decision.route,
             emit(event) {
               // Compare substance, not wave numbers, reviewer names or order.
               // Retain fingerprints rather than a second copy of long answers.
-              if (event.kind === "post") {
-                (event.round === 1 ? openings : replies).add(event.from);
-                if (!prepared) ticket.observations.add(Bun.hash.xxHash64(event.text));
-              }
+              if (!prepared && event.kind === "post") ticket.observations.add(Bun.hash.xxHash64(event.text));
               if (event.kind === "error") gaps.add(event.from);
               emit(event);
             },
             state: emit,
           }, runSignal);
           runSignal.throwIfAborted();
-          const coverage = `Wave ${wave}: ${openings.size}/${members.length} opening posts · ${replies.size} reviewers posted after peer input.`;
-          emit({ kind: "state", from: "Swarm", state: "review", round: 0, text: coverage });
           if (gaps.size) {
             ticket.degraded = true;
             ctx.addAdditionalContext?.(`Partial wave ${wave}: ${[...gaps].join(", ")}. Inspect delivery and worker failures. Preserve usable conclusions and cover only unanswered checks within operator limits. Do not rerun the same dispatch.`);
@@ -902,7 +898,7 @@ export default function swarm(pi: ExtensionAPI): void {
             ticket.handoff.degraded = ticket.degraded;
             ctx.addAdditionalContext?.(`Save wave ${wave} with swarm_checkpoint now. Eligible evidence: ${[...prepared.anchors.keys()].join(", ")}. ${followThrough(limit - wave)}`);
           }
-          const text = [notice, coverage, prepared?.references, summary].filter(Boolean).join("\n\n");
+          const text = [notice, prepared?.references, summary].filter(Boolean).join("\n\n");
           return { content: [{ type: "text", text }], details: { feedId, wave } };
         } catch (error) {
           const cancelled = runSignal.aborted;
