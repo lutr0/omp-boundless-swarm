@@ -10,16 +10,42 @@ In this scripted replay, a 64-agent team checks Kepler-10 observations. Two revi
 Use a swarm to compare the failure modes of these two queue designs.
 orchestrate a swarm to implement the parser and formatter in separate files.
 workflowz: use a swarm to challenge the proposed rollout and check its rollback plan.
-/swarm --open --persistent --waves=3 Which SQLite settings protect commits across power loss?
+/swarm Which SQLite settings protect commits across power loss? Check the documentation.
 ```
 
 Use the standalone lowercase word `swarm` in ordinary composer prose, including alongside native `orchestrate` or `workflowz`. Use fenced or inline code to quote it; paths and quote blocks do not activate it. The keyword does not parse slash options; use `/swarm` directly for those. Set `OMP_SWARM_KEYWORD=off` to disable keyword activation.
 
-For a short launch, type `/swarm <goal>`. The visible request contains just the run ID and goal. To watch without interrupting OMP, open Tern’s command palette and choose **Open Swarm Board**. No launch flag is needed.
+Type `/swarm <goal>`. The coordinator chooses the team and the next action as results arrive. It can start with design review, investigate a disputed claim, then return to review in the same run. For an implementation request it can also delegate isolated edits, inspect the merged patch and test it. No flags or mode selection needed.
+
+The visible request contains just the run ID and goal. To watch without interrupting OMP, type `/swarm board` or choose **Open Swarm Board** in Tern.
+
+## When to use Swarm
+
+**Use Swarm when one finding can change what several reviewers should check next.** For a small fix with a reliable failing test, stick with plain OMP. You’ll avoid the extra model calls and review time.
+
+```text
+/swarm Can this queue charge twice? Cite the decisive lines and give the earliest counterexample.
+```
+
+Suppose the queue retries for 48 hours but the payment gateway forgets a key after 24. A reviewer might conclude that reusing the same job ID prevents duplicates. Another can challenge that claim with a lost reply and a retry at exactly 24 hours. Swarm sends the objection back to the author and the other readers of that post. The coordinator must check the expiry boundary, not count votes. Asking the question doesn’t authorize a patch.
+
+| What you already have in OMP | What Swarm adds |
+| --- | --- |
+| `orchestrate` splits work across native tasks and verifies the combined result. | Each review question can get two independent pairs: analyst and critic, dreamer and tester. The board distinguishes an assigned handoff from delivery and an actual reply. |
+| `workflowz` runs a repeatable pipeline over known inputs. | When the next question depends on a finding, the coordinator can switch between sourced investigation, review and authorized changes in the same run. Only reviewers with new messages take another turn. |
+| `/vibe` keeps a director and persistent workers. | A shared feed shows who saw which finding. A challenge follows the original recipients without broadcasting to the whole team. Swarm does not start Vibe or require a second director. |
+| `/goal` keeps an objective active. `/ratchet` evaluates changes against a trusted gate. | Repeated findings trigger a goal check rather than earning another automatic pass. In Ratchet, reviewers can challenge screened training observations; they never grade held-out cases. |
+| OMP’s optional advisor can follow the session transcript. | For ordinary Swarm runs, a separate tool-free advisor gets a screened proposal per scope. It must challenge before accepting. An unresolved objection keeps the run incomplete. Acceptance is not a passing test. |
+
+**What you can measure:** the 64-reviewer wave in the [offline replay](launch/README.md) uses **69 reviewer turns**: 64 openings and five follow-ups. Waking every reviewer for all five rounds would take 320 turns. That’s a hypothetical broadcast, **not** a benchmark against native OMP or a measure of token cost. The count excludes other waves, routing, coordination and advisor calls.
+
+On your own task, use `/swarm board` to see who received a finding and replied. Look for the bug reproduced, test passed or decision changed.
 
 ## How a decision gets challenged
 
-For example, ask `/swarm --read-only Can retrying this queue job charge a customer twice?` The coordinator might propose “no, because jobs have unique IDs.” The advisor can ask what happens if the payment succeeds but the acknowledgment is lost. The coordinator then has to check that case, cite the result and defend or narrow the claim. Repeating the same proposal and evidence does not count.
+If a reviewer disputes a finding, `@challenge:Analyst1#2` followed by the counterexample reaches the author and the other reviewers who received that exact round-two post. The challenger must have received it too. This is a request to recheck evidence, not a ruling.
+
+When an ordinary wave repeats only prior findings, the board shows **Goal check**. The coordinator compares the work to your latest objective and looks for a different decisive test instead of repeating the same review. An advisor asking for another revision also triggers that reassessment.
 
 - The coordinator calls `swarm_advice` with a screened proposal and evidence. A separate, tool-free Boundless seat challenges it. The first reply cannot approve the proposal.
 - The coordinator answers the objection with a revised claim or new observations. The advisor can accept, ask for another revision, or flag a blocker. Unresolved reviews prevent a successful run. Acceptance is not proof and does not replace an operator check.
@@ -79,7 +105,12 @@ Check `omp models find deepseek-v4.1-flash-1214` for the default Boundless discu
 
 ## Direct commands
 
-Submit `/swarm` in the main session. Put options before the goal; use `--` if the goal itself starts with `--`.
+Submit `/swarm <goal>` in the main session. Describe the outcome and constraints in ordinary language. For example: `/swarm Investigate slow imports, implement the best fix and measure the difference`.
+
+<details>
+<summary>Optional operator overrides for exact limits, access restrictions and saved runs</summary>
+
+Put options before the goal; use `--` if the goal itself starts with `--`.
 
 | Options | Behavior |
 | --- | --- |
@@ -99,10 +130,12 @@ Submit `/swarm` in the main session. Put options before the goal; use `--` if th
 For example, with normal tool approvals in place:
 
 ```sh
-omp --wait-async -p '/swarm --open --persistent --waves=3 Compare the documented limits in two releases'
+omp --wait-async -p '/swarm Compare the documented limits in two releases'
 OMP_SWARM_VERIFY_JSON='["bun","test","tests/swarm-feed.test.ts"]' \
   omp --wait-async -p '/swarm --verify --minutes=5 Review the local feed behavior in this plugin checkout'
 ```
+
+</details>
 
 Use the final explicit `-p` argument for headless activation, not stdin or a tool bridge. OMP's own time, model, context, and tool limits still apply. The plugin does not impose a generated-output token or post-length cap on discussion replies, or truncate the feed by size; the provider can still limit output, and OMP can limit what it displays or returns to the parent.
 
@@ -113,7 +146,7 @@ Use `/ratchet swarm <objective>` to add independent challenges to native OMP Rat
 In OMP inside a Tern pane, submit:
 
 ```text
-/swarm --agents=64 --read-only Compare the two queue designs.
+/swarm Compare the two queue designs with 64 independent reviewers. Do not change any files.
 ```
 
 The parent submits one tool call with all 64 initial reviewer assignments. Short names like `R1` and concrete, one-line focuses keep the call compact; share success criteria in the goal and assign scoped evidence only where needed. These reviewers have no file tools. Read-only scouts and isolated builders are separate native tasks and are recruited based on the work, not the reviewer count.
@@ -124,7 +157,7 @@ Budget for 64 opening model turns, plus one turn per reviewer who receives a new
 
 ### Delegate by outcome
 
-For broad work the default is to open all independent lines of investigation together. Ask `/swarm --research Compare queue designs under retries, restarts and regional outages`. The coordinator can submit these as three **tracks** in one call. Each track launches four tool-free reviewers:
+For broad work the default is to open all independent lines of investigation together. Ask `/swarm Compare queue designs under retries, restarts and regional outages`. The coordinator can submit these as three **tracks** in one call. Each track launches four tool-free reviewers:
 
 - An **analyst** proposes a baseline. A **critic** starts independently, then attacks that proposal.
 - A **dreamer** proposes a non-obvious rival and predicts where it should win. A **tester** designs a way to disprove it. The coordinator checks the prediction before treating it as evidence.
@@ -158,7 +191,7 @@ swarm-builder:
 `@performance` is an example OMP model role. Define it in OMP's `modelRoles` (for example `performance: boundless/moonshotai/kimi-k3.1-pro`), or use an existing quoted `@role`. OMP selects the base model, not tools or reasoning effort. A role pin overrides the planner's model for that position. Only authenticated models from the supported Boundless aliases are accepted; missing or incompatible pins do not fall back to another provider.
 
 ```text
-/swarm --roles=analyst,latency,critic --board Compare the two queue designs
+/swarm Compare the two queue designs. Include a latency specialist and an independent critic.
 ```
 
 Without `--roles`, including with the `swarm` keyword, the parent can choose roles per assignment. On an explicit member list, omitted roles default to `analyst` first and `critic` last. Middle seats rotate through `reviewer`, `tester`, `dreamer` (in research: `extractor`, `dreamer`, `tester`). Override any profile by name. New discussion profiles need `instructions`. These go to the assigned Boundless worker, not directly to the router or board. Keep them free of sensitive information. Profiles don't grant tools or remove the independent research challenge.
