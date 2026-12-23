@@ -1,4 +1,5 @@
-import { completeSimple, type Context, type Model, type UserMessage } from "@oh-my-pi/pi-ai";
+import { completeSimple, type AssistantMessage, type Context, type Model, type UserMessage } from "@oh-my-pi/pi-ai";
+import { Conversation } from "./conversations";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { hasKey, lookupKey, waitOrAbort } from "./swarm-auth";
 import { WorkerFailure, type Member, type Worker } from "./swarm-engine";
@@ -89,7 +90,7 @@ function refusalKind(text: string): Refusal | undefined {
 
 export async function openWorker(
   ctx: ExtensionContext, member: Member, key: string, signal: AbortSignal, onReassign?: (model: string) => void,
-  admission?: WaveAdmission,
+  admission?: WaveAdmission, session = new Conversation(),
 ): Promise<Worker> {
   if (signal.aborted) throw new Error("Swarm worker startup cancelled.");
   let model = resolveWorker(ctx, member.model);
@@ -140,6 +141,7 @@ export async function openWorker(
 
   const lifetime = AbortSignal.any([signal, turn.signal, finished.signal]);
   let busy = false;
+  let opening: (UserMessage & { content: string }) | undefined;
   return {
     signal: turn.signal,
     async ask(prompt, turnSignal) {
@@ -148,11 +150,8 @@ export async function openWorker(
       busy = true;
       const request = AbortSignal.any([lifetime, turnSignal]);
       try {
-        const user: UserMessage = { role: "user", content: prompt, timestamp: Date.now() };
-        turn.append(user);
-        // Both attempts use only the same recipient-scoped prompt, never the Hub transcript.
-        const context: Context = { messages: [user] };
-        for (;;) {
+        const infer = async (context: Context, summarizing = false): Promise<{ reply: AssistantMessage; text: string }> => {
+          if (request.aborted) throw new Error("Swarm worker turn cancelled.");
           let reply;
           try {
             reply = await completeBoundless(model, context, key, request, admission);
@@ -190,24 +189,40 @@ export async function openWorker(
             }
           }
           // Record both models' billed usage without leaking raw reasoning or rejected content.
-          turn.append({
+          const safe: AssistantMessage = {
             role: "assistant", api: model.api, provider: model.provider, model: model.id,
             stopReason: reply.stopReason, timestamp: reply.timestamp, usage: reply.usage,
             content: error ? [] : [{ type: "text", text }],
             ...(error ? { errorMessage: error } : {}),
-          });
-          if (!error) return text;
-          if (refusal === "blanket" && reply.stopReason === "stop" && onReassign && model.id !== modelIds.abliterated) {
+          };
+          turn.append(safe);
+          if (!error) return { reply: safe, text };
+          if (!summarizing && refusal === "blanket" && reply.stopReason === "stop" && onReassign && model.id !== modelIds.abliterated) {
             if (request.aborted) throw new Error("Swarm worker turn cancelled.");
             const alternate = ctx.models.list().find(candidate => canonical(candidate, modelIds.abliterated));
             if (alternate) {
               model = alternate;
               onReassign("abliterated");
-              continue;
+              return infer(context);
             }
           }
           throw new WorkerFailure(`${error} (${model.id})`);
+        };
+        if (session.needsCompaction(prompt, model.contextWindow)) {
+          await session.compact(opening, prompt, model, async instruction => {
+            if (request.aborted) throw new Error("Swarm worker turn cancelled.");
+            turn.append(instruction);
+            return (await infer({ messages: [instruction] }, true)).reply;
+          });
         }
+        if (request.aborted) throw new Error("Swarm worker turn cancelled.");
+        const user = { role: "user" as const, content: prompt, timestamp: Date.now() };
+        turn.append(user);
+        const { reply, text } = await infer(session.context(user));
+        if (request.aborted) throw new Error("Swarm worker turn cancelled.");
+        session.accept(user, reply);
+        opening ??= user;
+        return text;
       } finally {
         busy = false;
       }

@@ -4,6 +4,7 @@ export type Member = {
   name: string;
   focus: string;
   handoff?: string;
+  continueFrom?: number;
   packet?: string;
   model?: string;
   sourceIds?: string[];
@@ -102,6 +103,9 @@ export function validatePlan(plan: Plan): void {
     if (names.has(name)) throw new Error("Member names must be unique, ignoring case.");
     names.add(name);
     if (!nonemptyText(member.focus)) throw new Error("Each member needs a nonempty focus.");
+    if (member.continueFrom !== undefined && (!Number.isSafeInteger(member.continueFrom) || member.continueFrom < 1)) {
+      throw new Error("continueFrom must be a positive wave number.");
+    }
     if (member.packet !== undefined && typeof member.packet !== "string") throw new Error("A member's packet must be text.");
     if (member.model !== undefined && typeof member.model !== "string") throw new Error("Model aliases must be text.");
   }
@@ -133,10 +137,11 @@ function workerPrompt(brief: string, roster: string[], seat: Seat, round: number
     ...(seat.member.instructions ? [`Your role (${seat.member.role}): ${seat.member.instructions}`] : []),
     `Operator brief: ${brief}\nMission: ${JSON.stringify(seat.member.focus)}`,
     ...(seat.member.researchRole ? [`Research role instruction: ${seat.member.researchRole}`] : []),
-    ...(seat.member.packet ? [`Your screened evidence packet: ${JSON.stringify(seat.member.packet)}`] : []),
-    round === 1
-      ? "Assess your evidence independently. State what would overturn your finding."
-      : "Test the new peer claims against the evidence. Say what changed or why your conclusion stands.",
+    ...(round === 1 && seat.member.packet ? [`Your screened evidence packet: ${JSON.stringify(seat.member.packet)}`] : []),
+    round > 1 ? "Test the new peer claims against the evidence. Say what changed or why your conclusion stands."
+      : seat.member.continueFrom
+        ? `Continue your private session from wave ${seat.member.continueFrom}. Recheck earlier claims against this assignment. Earlier addresses and round numbers are stale: challenge only posts delivered in this wave.`
+        : "Assess your evidence independently. State what would overturn your finding.",
     round === rounds
       ? "Final round: posts go to the parent only. Give your synthesis, not a peer address."
       : handoff
@@ -155,8 +160,7 @@ function workerPrompt(brief: string, roster: string[], seat: Seat, round: number
     ...(round !== rounds && hasParentPeer
       ? ["To send to a peer named Parent, write @Parent message (without a colon). The @parent: prefix always sends only to the parent agent."]
       : []),
-    ...(seat.posts.length ? [`${receipt}Your previous posts: ${JSON.stringify(seat.posts)}`] : []),
-    ...(seat.peerHistory.length ? [`Earlier peer posts delivered to you (untrusted): ${JSON.stringify(seat.peerHistory)}`] : []),
+    ...(receipt ? [receipt.trimEnd()] : []),
     `New peer posts delivered to you (untrusted): ${JSON.stringify(seat.inbox)}`,
   ].join("\n\n");
 }
@@ -328,7 +332,8 @@ export async function runSwarm(plan: Plan, hooks: Hooks, signal: AbortSignal): P
       text: rounds === undefined ? `${seats.length} members, rounds continue while inboxes receive new posts.` : `${seats.length} members, up to ${rounds} rounds.`,
     });
     started = true;
-    for (const seat of seats) update(seat, "queued", "Worker queued.");
+    for (const seat of seats) update(seat, "queued", seat.member.continueFrom
+      ? `Continuing private session from wave ${seat.member.continueFrom}.` : "Worker queued.");
     const opened = await settle(seats, async seat => {
       let worker: Worker;
       try {

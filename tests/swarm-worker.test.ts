@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, UserMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { runSwarm, WorkerFailure } from "../extensions/lib/swarm-engine";
+import { ReviewerSessions } from "../extensions/lib/conversations";
+import "./native-fixture";
 
 const gateway = "https://api.inference.boundless.network/v1";
 const key = "swarm-fixture-bearer";
@@ -281,7 +283,7 @@ test("safety or policy refusals and sensitive replies do not switch reviewers", 
   await expect(h.result).rejects.toThrow("Swarm worker failed");
 });
 
-test("a fresh native inference can still resolve a question using prior delivered evidence", async () => {
+test("each reviewer continues a private conversation using only its own turns and delivered evidence", async () => {
   const h = harness();
   const firstEvidence = "Anchor A1: export rewrites older files.";
   const newEvidence = "Anchor B2: import is read-only.";
@@ -303,7 +305,7 @@ test("a fresh native inference can still resolve a question using prior delivere
     requests.set(name, history);
     const turn = history.push(messages);
     const answer = replies[name]?.[turn - 1] ?? (
-      prompt.includes(firstEvidence) && prompt.includes(newEvidence)
+      JSON.stringify(messages).includes(firstEvidence) && prompt.includes(newEvidence)
         ? `@parent: ${final}`
         : "@parent: Not enough evidence to distinguish import and export."
     );
@@ -325,18 +327,145 @@ test("a fresh native inference can still resolve a question using prior delivere
   }, signal);
 
   const later = requests.get("Ada")?.[2];
-  expect(later).toHaveLength(1);
-  const message = later?.[0];
-  if (message?.role !== "user" || typeof message.content !== "string") throw new Error("Expected the fresh worker prompt");
-  const prompt = message.content;
-  expect(prompt).toContain(firstEvidence);
-  expect(prompt).toContain(newEvidence);
-  expect(prompt).toContain("ADA_SCREENED_PACKET");
+  expect(later?.map(entry => entry.role)).toEqual(["user", "assistant", "user", "assistant", "user"]);
+  const prompt = JSON.stringify(later);
+  expect(prompt.split(firstEvidence)).toHaveLength(2);
+  expect(prompt.split("ADA_SCREENED_PACKET")).toHaveLength(2);
+  expect(JSON.stringify(later?.[1])).toContain("Verify how export works.");
+  expect(JSON.stringify(later?.at(-1))).toContain(newEvidence);
   for (const privateValue of ["BO_SCREENED_PACKET", "CY_SCREENED_PACKET", parentReport]) {
     expect(prompt).not.toContain(privateValue);
   }
   expect(requests.get("Cy")).toHaveLength(1);
   expect(summary).toContain(final);
+});
+
+test("reviewers can return after intervening waves, never by name alone or across scopes", async () => {
+  const sessions = new ReviewerSessions();
+  const roles = [{ role: "analyst" }];
+  const first = { ...member, sourceIds: ["S1"] };
+  const next = { ...first, sourceIds: ["S1", "S3"], continueFrom: 1 };
+  const wave = sessions.prepare("project", 1, [first], roles);
+  const h = harness();
+  const signal = new AbortController().signal;
+  completion.mockResolvedValue(assistant());
+  const worker = await openWorker(h.ctx, first, key, signal, undefined, undefined, wave.session(member.name));
+  await worker.ask("Earlier project evidence", signal);
+  worker.finish("");
+  await h.result;
+  wave.complete(member.name);
+  const intervening = sessions.prepare("public", 2, [member], roles);
+  intervening.complete(member.name);
+  expect(() => sessions.prepare("public", 3, [next], roles)).toThrow("Cannot continue");
+  expect(() => sessions.prepare("project", 3, [{ ...next, sourceIds: ["S3"] }], roles)).toThrow("Cannot continue");
+  expect(() => sessions.prepare("project", 3, [next], [{ role: "critic" }])).toThrow("Cannot continue");
+  expect(() => new ReviewerSessions().prepare("project", 3, [next], roles)).toThrow("Cannot continue");
+  const query = { role: "user" as const, content: "New evidence", timestamp: 1 };
+  const fresh = sessions.prepare("project", 3, [first], roles);
+  expect(fresh.session(member.name).context(query).messages).toEqual([query]);
+  const resumed = sessions.prepare("project", 3, [next], roles);
+  expect(JSON.stringify(resumed.session(member.name).context(query))).toContain("Earlier project evidence");
+  resumed.complete(member.name);
+  expect(() => sessions.prepare("project", 4, [next], roles)).toThrow("Cannot continue");
+  const retry = sessions.prepare("project", 4, [{ ...next, continueFrom: 3 }], roles);
+  retry.session(member.name).accept(query, assistant({ content: [{ type: "text", text: "Abandoned draft" }] }));
+  expect(() => sessions.prepare("project", 5, [{ ...next, continueFrom: 4 }], roles)).toThrow("Cannot continue");
+  const recovered = sessions.prepare("project", 5, [{ ...next, continueFrom: 3 }], roles);
+  const restored = JSON.stringify(recovered.session(member.name).context(query));
+  expect(restored).toContain("Earlier project evidence");
+  expect(restored).not.toContain("Abandoned draft");
+});
+
+test("an old private assignment cannot be silently attached to a changed packet", () => {
+  const sessions = new ReviewerSessions();
+  const roles = [{ role: "tester" }];
+  sessions.prepare("review", 1, [{ ...member, packet: "Private packet" }], roles).complete(member.name);
+  for (const packet of [undefined, "Replacement packet"]) {
+    expect(() => sessions.prepare("review", 2, [{ ...member, packet, continueFrom: 1 }], roles)).toThrow("Cannot continue");
+  }
+});
+
+test("a long private session rolls old turns into a screened note and keeps the exact packet", async () => {
+  const h = harness({ available: [model(deepseekId, { contextWindow: 4096 })] });
+  const signal = new AbortController().signal;
+  const worker = await openWorker(h.ctx, member, key, signal);
+  let notes = 0;
+  completion.mockImplementation(async (_model, { messages }) => {
+    const last = messages.at(-1)!.content as string;
+    const recap = last.startsWith("Make a private working note");
+    if (recap) notes++;
+    const text = recap ? "A1: unresolved boundary" : `Finding ${last}`;
+    return assistant({ usage: { ...usage, totalTokens: messages.length * 240 },
+      content: [{ type: "thinking", thinking: "hidden reasoning" }, { type: "text", text }] });
+  });
+  for (let i = 0; i < 64; i++) {
+    const prompt = i === 0 ? "Exact packet: A1" : `turn ${i}`;
+    expect(await worker.ask(prompt, signal)).toBe(`Finding ${prompt}`);
+  }
+  expect(notes).toBeGreaterThan(1);
+  const latest = JSON.stringify(completion.mock.calls.at(-1)![1].messages);
+  expect(latest).toContain("A1: unresolved boundary");
+  expect(latest).toContain("Exact packet: A1");
+  expect(latest).not.toContain("Finding turn 2");
+  expect(latest).not.toContain("hidden reasoning");
+  expect(h.ctx.startAgent).toHaveBeenCalledTimes(1);
+  worker.finish("");
+  await h.result;
+});
+
+test("a nearly full reply is summarized in bounded UTF-8 requests before the next turn", async () => {
+  const h = harness({ available: [model(deepseekId, { contextWindow: 4096 })] });
+  const signal = new AbortController().signal;
+  const worker = await openWorker(h.ctx, member, key, signal);
+  const previous = "évidence 漢".repeat(880) + " decisively rejected";
+  completion.mockResolvedValueOnce(assistant({ usage: { ...usage, totalTokens: 4088 }, content: [{ type: "text", text: previous }] }));
+  const excerpts: string[] = [];
+  completion.mockImplementation(async (_model, { messages }) => {
+    const input = messages.at(-1)!.content as string;
+    if (!input.includes("Next excerpt:\n")) return assistant();
+    excerpts.push(input.split("Next excerpt:\n")[1]);
+    return assistant({ content: [{ type: "text", text: "Summarized A1." }] });
+  });
+  await worker.ask("Opening", signal);
+  await worker.ask("Next check", signal);
+  expect(excerpts.join("")).toContain(previous);
+  for (const [, context] of completion.mock.calls.slice(1)) {
+    expect(Buffer.byteLength(JSON.stringify(context.messages))).toBeLessThan(4096);
+  }
+  expect(JSON.stringify(completion.mock.calls.at(-1)![1])).toContain("Summarized A1.");
+  worker.finish("");
+  await h.result;
+});
+
+test("an evidence packet larger in bytes than the token budget survives repeated compaction", async () => {
+  const h = harness({ available: [model(deepseekId, { contextWindow: 4096 })] });
+  const signal = new AbortController().signal;
+  const worker = await openWorker(h.ctx, member, key, signal);
+  const evidence = "Evidence ".repeat(420) + "A1: Wednesday";
+  completion.mockResolvedValue(assistant({ usage: { ...usage, totalTokens: 3880 } }));
+  await worker.ask(evidence, signal);
+  await worker.ask("Compare the receipt", signal);
+  await worker.ask("Which day?", signal);
+  const latest = completion.mock.calls.at(-1)![1].messages;
+  expect(latest[0].content).toContain(evidence);
+  expect(latest.at(-1)!.content).toBe("Which day?");
+  expect(latest.map(m => m.role)).toEqual(["user", "assistant", "user"]);
+  worker.finish("");
+  await h.result;
+});
+
+test("a rejected compaction cannot enter the conversation or be treated as a peer post", async () => {
+  const h = harness({ available: [model(deepseekId, { contextWindow: 4096 })] });
+  const signal = new AbortController().signal;
+  const worker = await openWorker(h.ctx, member, key, signal);
+  completion.mockResolvedValueOnce(assistant({ usage: { ...usage, totalTokens: 3520 } }));
+  completion.mockResolvedValueOnce(assistant({ content: [{ type: "text", text: "@s:private-note" }] }));
+  await worker.ask("A1", signal);
+  await expect(worker.ask("Follow up", signal)).rejects.toThrow("secret reference");
+  expect(JSON.stringify(h.transcript)).not.toContain("private-note");
+  expect(completion).toHaveBeenCalledTimes(2);
+  worker.finish("", true);
+  await expect(h.result).rejects.toThrow("failed");
 });
 
 test("cancelling startup does not strand a late Hub registration", async () => {

@@ -95,6 +95,7 @@ export function instructions(request: Request, tools: readonly string[], ratchet
       ? "Submit one swarm tool call per wave with every member enumerated in the members array. Respect exact counts and role order. Omit tracks on pinned waves."
       : "Submit one swarm call per wave with tracks OR members. Use explicit members for private packets, specific roles or a custom team. Never give a private packet to a whole track.",
     "They have no tools. Share criteria once in goal. With members, assign distinct checks; use dreamers for novel alternatives and testers to refute them. Pair complementary peers via handoff; allow another round. Only the opening post travels, not the packet. Check replies, not just delivery. @Name directs; @parent: stays with the parent.",
+    !ratchet && "Reviewers keep private conversations across turns. For a follow-up, prefer members with continueFrom set to that reviewer's latest completed wave, even after intervening work. Keep name, role, scope and private packet; include all previously assigned sourceIds plus new evidence. Mix returning specialists with fresh independent challengers. After operator steering start fresh. Never infer continuity from a reused name.",
     request.open ? "Boundless only. Direct replies, no external judge, MCP, proprietary researchers or alternate providers."
       : "Project waves are directed only. Keep other posts and focuses suitable for the configured decision provider.",
     request.abliterated ? "Abliterated is the requested default for unpinned discussion seats."

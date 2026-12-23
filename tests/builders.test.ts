@@ -6,14 +6,12 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { installBuilders } from "../extensions/lib/builders";
 import { type AdvicePlan, advisorTurn, scriptedAdvice } from "./advisor-fixture";
+import "./native-fixture";
 
 const settings = new Map<string, unknown>();
 // Bare Bun does not provide the OMP runtime shim. The opt-in native test below does.
 mock.module("@oh-my-pi/pi-coding-agent", () => ({
   SettingsManager: { create: () => ({ rawValue: ({ segments }: { segments: string[] }) => settings.get(segments.join(".")) }) },
-}));
-mock.module("@oh-my-pi/pi-natives", () => ({
-  editInspect: (_mode: string, args: string) => ({ paths: [JSON.parse(args).path], fileOps: [] }),
 }));
 
 const deepseek = {

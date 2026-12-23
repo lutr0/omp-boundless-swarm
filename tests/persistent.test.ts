@@ -41,6 +41,7 @@ test.each([false, true])("persistent comparisons preserve earlier coverage gaps 
             goal: "Compare two limits", rounds: 2,
             members: ["Analyst", "Skeptic"].map(name => ({
               name, focus: "Verify the current limit.", sourceIds: !partial && n === 2 && name === "Analyst" ? ["S1", "S2"] : ["S" + n],
+              ...(!partial && n === 2 && name === "Analyst" && { continueFrom: 1 }),
             })),
             research: partial && n === 2 ? {
               scope: "project", question: "What does version 2 support?",
@@ -79,6 +80,9 @@ test.each([false, true])("persistent comparisons preserve earlier coverage gaps 
     const critics = packets.filter(p => p.model === "deepseek/deepseek-v4.1-flash-1214");
     expect(analysis).toHaveLength(2);
     expect(critics).toHaveLength(2);
+    expect(analysis[1].prompt.includes("decisive final observation")).toBe(!partial);
+    expect(critics[1].prompt).not.toContain("decisive final observation");
+    expect(critics[1].prompt).not.toContain("Version 1: 10 items.");
     for (const { prompt } of analysis) expect(prompt).toContain("Compare absolute and relative changes.");
     for (const { prompt } of critics) {
       expect(prompt).not.toContain("Compare absolute and relative changes.");
@@ -338,7 +342,7 @@ test.each([
       if (model !== "parent") {
         const prompt = JSON.stringify(messages);
         const name = /You are (\w+),/.exec(prompt)?.[1] ?? "(unknown)";
-        const round = Number(/This is round (\d+)/.exec(prompt)?.[1]);
+        const round = Number(/This is round (\d+)/.exec(JSON.stringify(messages.at(-1)))?.[1]);
         turns.push({ name, round, receivedNote: prompt.includes(note), receivedSource: prompt.includes(source.excerpt),
           toolCount: tools?.length ?? 0 });
         const content = round === 1 && name === sender ? `@${recipient.toLowerCase()} ${note}`
@@ -422,6 +426,60 @@ test.each([
   }
 }, 16000);
 
+test("the OMP host compacts private reviewer history without broadcasting the note", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-compact-"));
+  const privateNote = "A1 is still disputed: investigate the receipt.";
+  const packet = "Wednesday ".repeat(420) + "PRIVATE END";
+  const followups: string[] = [];
+  let launched = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const { model, messages, tools } = await req.json();
+      const advice = fixtureAdvice(model, messages, tools, releaseAdvice);
+      if (advice) return advice;
+      if (model !== "parent") {
+        const last = JSON.stringify(messages.at(-1).content);
+        if (last.includes("Make a private working note")) return fixtureChunk(model, { role: "assistant", content: privateNote });
+        if (last.includes("This is round 2")) {
+          followups.push(JSON.stringify(messages));
+          return fixtureChunk(model, { role: "assistant", content: "Checked the receipt." });
+        }
+        const analyst = last.includes("You are Analyst,");
+        const delta = { role: "assistant", content: analyst ? "Initial finding." : "@Analyst Recheck the receipt." };
+        return fixtureChunk(model, delta, analyst ? 125000 : undefined);
+      }
+      if (!tools || !messages.some((m: FixtureMessage) => m.role === "user")) {
+        return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
+      }
+      if (launched) return fixtureChunk(model, { role: "assistant", content: "Review finished." });
+      launched = true;
+      return fixtureCall(model, "compact", "swarm", {
+        goal: "Test receipt timing", rounds: 2, members: [
+          { name: "Analyst", focus: "Check timing", packet },
+          { name: "Critic", focus: "Challenge assumptions" },
+        ],
+      });
+    },
+  });
+  try {
+    const [exit, out, err] = await runFixture(dir, server.url, "/swarm --waves=1 Test receipt timing", { direct: true });
+    expect(exit, out + err).toBe(0);
+    expect(followups, out + err).toHaveLength(1);
+    expect(followups[0]).toContain(privateNote);
+    expect(followups[0]).toContain(packet);
+    const feeds = join(dir, ".omp/agent/swarm");
+    const board = (await readdir(feeds)).find(file => file.endsWith(".swarm"))!;
+    const events = await Bun.file(join(feeds, board)).text();
+    expect(events).toContain("Checked the receipt.");
+    expect(events).not.toContain(privateNote);
+    expect(events).not.toContain("PRIVATE END");
+  } finally {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 16000);
+
 test("one plain goal moves between ordinary review, sourced investigation and independent recheck", async () => {
   const dir = await mkdtemp(join(tmpdir(), "swarm-adaptive-"));
   const source = { id: "S1", anchor: "schedule.txt:1", excerpt: "Release candidates ship Wednesday; stable releases ship Friday." };
@@ -492,7 +550,7 @@ test("compact research dispatch fans out 13 questions into 52 reviewers with loc
       if (advice) return advice;
       const text = JSON.stringify(messages);
       if (model !== "parent") {
-        const [, name, round] = /You are (\w+), a reviewer\. This is round (\d+)/.exec(text)!;
+        const [, name, round] = /You are (\w+), a reviewer\. This is round (\d+)/.exec(JSON.stringify(messages.at(-1)))!;
         seen.set(`${name}:${round}`, text);
         return fixtureChunk(model, { role: "assistant", content: round === "1" ? `Hypothesis by ${name}.` : "@parent: Tested logically against the assigned baseline." });
       }
@@ -865,8 +923,9 @@ function fixtureCall(model: string, id: string, name: string, args: unknown) {
   ] });
 }
 
-function fixtureChunk(model: string, delta: { role: string; content?: string; tool_calls?: unknown[] }) {
+function fixtureChunk(model: string, delta: { role: string; content?: string; tool_calls?: unknown[] }, inputTokens?: number) {
   const chunk = { id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 1, model,
+    ...(inputTokens && { usage: { prompt_tokens: inputTokens, completion_tokens: 5, total_tokens: inputTokens + 5 } }),
     choices: [{ index: 0, delta, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }] };
   return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "Content-Type": "text/event-stream" } });
 }

@@ -19,6 +19,7 @@ import { boundlessKey, openWorker, resolveWorker } from "./lib/swarm-worker";
 import { Investigation } from "./lib/research";
 import { expandTracks } from "./lib/tracks";
 import { WaveAdmission } from "./lib/admission";
+import { ReviewerSessions } from "./lib/conversations";
 import { followThrough, instructions, parseRequest, usage, type Request } from "./lib/request";
 import { installScouts } from "./lib/scouts";
 import { advisorProfile, describeRoles, discussionRoles, initializeRoles, loadRoles } from "./lib/roles";
@@ -37,6 +38,7 @@ type Ticket = {
   request: Request;
   roles: ReturnType<typeof loadRoles>;
   investigation: Investigation;
+  sessions: ReviewerSessions;
   review: DecisionReview;
   next: Set<"public" | "project" | "patch" | "research" | "review">;
   advising?: AbortController;
@@ -320,7 +322,7 @@ export default function swarm(pi: ExtensionAPI): void {
     const duration = request.minutes ? request.minutes * 60_000 : Infinity;
     const ticket: Ticket = {
       sessionId: ctx.sessionManager.getSessionId(), activation, request, argv, handoff, roles,
-      investigation: new Investigation(), review: new DecisionReview(), next: new Set(),
+      investigation: new Investigation(), sessions: new ReviewerSessions(), review: new DecisionReview(), next: new Set(),
       waves: 0, observations: new Set(), freshWaves: 0, reviewed: 0, failed: false, pendingSteers: 0,
       deadline: Date.now() + duration, lifetime: new AbortController(), repairs: 0, repairProgress: false, verified: false,
     };
@@ -454,6 +456,7 @@ export default function swarm(pi: ExtensionAPI): void {
         ticket.operatorDirected = true;
         ticket.advising?.abort();
         ticket.review.steered();
+        ticket.sessions = new ReviewerSessions();
         ticket.pendingSteers++;
         recordSteers(ticket);
         if (ticket.activity?.pending && !ctx.isIdle() && !dispatchRefusal(ticket)) {
@@ -802,6 +805,7 @@ export default function swarm(pi: ExtensionAPI): void {
         members: optional(Type.Array(Type.Object({
           name: Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$" }),
           focus: Type.String({ minLength: 1, description: "This member's independent assignment." }),
+          continueFrom: optional(Type.Integer({ minimum: 1, description: "Resume this same named reviewer's latest completed wave in this run. Keep role, scope and private packet; reassign all prior research sourceIds. Omit for an independent reviewer." })),
           handoff: optional(Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$", description: "Peer to challenge the opening finding. Requires multiple rounds." })),
           role: optional(Type.String({ pattern: "^[a-z][a-z0-9_-]*$", description: "Discussion profile, e.g. tester or critic. Omit for an operator-pinned roster." })),
           packet: optional(Type.String({ description: "Screened evidence for this member only. Omit or null for research." })),
@@ -849,6 +853,9 @@ export default function swarm(pi: ExtensionAPI): void {
         if (chosen && request.roles) throw new Error("The operator pinned --roles. Omit member.role.");
         const roster = chosen ? plan.members.map(member => member.role) : request.roles;
         const profiles = discussionRoles(ctx, ticket.roles, plan.members.length, !!plan.research, roster);
+        if (ticket.activation.kind === "ratchet" && plan.members.some(member => member.continueFrom !== undefined)) {
+          throw new Error("Ratchet reviews must start independently.");
+        }
         if (!ctx.startAgent) throw new Error("This OMP session does not support Agent Hub jobs.");
         const directedOnly = request.open || plan.research?.scope === "project" || plan.rounds === 1;
         const wave = ticket.waves + 1;
@@ -876,13 +883,14 @@ export default function swarm(pi: ExtensionAPI): void {
 
           // Setup can be corrected without spending a wave, consuming the
           // source IDs/challenge, or cancelling unrelated native work.
+          const sessions = ticket.sessions.prepare(plan.research?.scope ?? "review", wave, plan.members, profiles);
           const prepared = plan.research && ticket.investigation.prepare(plan, plan.research, profiles, !!input.tracks);
           const discussion = prepared?.plan ?? plan;
           const pinned = new Set<string>();
           const members = discussion.members.map((member, index) => {
             const { role, instructions } = profiles[index];
             if (pins[index]) pinned.add(member.name);
-            return { ...member, role, instructions, model: pins[index] ?? "deepseek" };
+            return { ...member, continueFrom: plan.members[index].continueFrom, role, instructions, model: pins[index] ?? "deepseek" };
           });
           ticket.preflightFailed = false;
           ticket.waves = wave;
@@ -901,7 +909,7 @@ export default function swarm(pi: ExtensionAPI): void {
               member.model = model;
               emit({ kind: "state", from: member.name, round: 0, role: member.role, model, state: "running",
                 text: `Reassigned after refusal · ${model}` });
-            }, admission),
+            }, admission, sessions.session(member.name)),
             coverage: text => emit({ kind: "state", from: "Swarm", state: "review", round: 0, text: `Wave ${wave}: ${text}` }),
             directedOnly: decision.directedOnly,
             route: decision.route,
@@ -911,7 +919,10 @@ export default function swarm(pi: ExtensionAPI): void {
               if (event.kind === "error") gaps.add(event.from);
               emit(event);
             },
-            state: emit,
+            state(event) {
+              if (event.state === "complete") sessions.complete(event.from);
+              emit(event);
+            },
           }, runSignal);
           runSignal.throwIfAborted();
           const stalled = !gaps.size && !prepared && ticket.observations.size === before && ticket.activation.kind !== "ratchet";
@@ -929,7 +940,9 @@ export default function swarm(pi: ExtensionAPI): void {
           }
           if (stalled) emit({ kind: "state", state: "review", round: 0, from: "Swarm",
             text: "Goal check · no new reviewer findings. Reassess the next check before expanding." });
-          const text = [notice, stalled && realign, prepared?.references, summary].filter(Boolean).join("\n\n");
+          const continuation = ticket.activation.kind !== "ratchet" && wave < limit &&
+            `Wave ${wave}. For same-scope follow-ups use members with continueFrom: ${wave} and the same name and role. Leave it out for a fresh assessment.`;
+          const text = [notice, continuation, stalled && realign, prepared?.references, summary].filter(Boolean).join("\n\n");
           return { content: [{ type: "text", text }], details: { feedId, wave } };
         } catch (error) {
           const cancelled = runSignal.aborted;

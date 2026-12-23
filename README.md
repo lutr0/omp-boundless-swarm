@@ -29,6 +29,10 @@ The visible request contains just the run ID and goal. To watch without interrup
 
 Suppose the queue retries for 48 hours but the payment gateway forgets a key after 24. A reviewer might conclude that reusing the same job ID prevents duplicates. Another can challenge that claim with a lost reply and a retry at exactly 24 hours. Swarm sends the objection back to the author and the other readers of that post. The coordinator must check the expiry boundary, not count votes. Asking the question doesn’t authorize a patch.
 
+**Keep an investigator on the case.** Try `/swarm Keep the same analyst on the retry bug as new evidence arrives, and have a fresh critic challenge each revision.` No flag is needed. Each reviewer keeps its own assignment, replies and delivered peer messages. Idle reviewers make no model calls. Near the context window, an extra call creates a private working note and keeps the current evidence packet intact. The note is not a peer post.
+
+The coordinator can bring a reviewer back with `continueFrom: 1` for a follow-up to wave 1. Use its latest completed wave, the same name, role, scope and private packet, and reassign all prior research source IDs. A new wave gets a separate inbox; reusing a name alone starts fresh. Steering clears saved reviewer conversations. These conversations last for the active run, not across restarts. `--resume` restores a comparison, not private transcripts.
+
 | What you already have in OMP | What Swarm adds |
 | --- | --- |
 | `orchestrate` splits work across native tasks and verifies the combined result. | Each review question can get two independent pairs: analyst and critic, dreamer and tester. The board distinguishes an assigned handoff from delivery and an actual reply. |

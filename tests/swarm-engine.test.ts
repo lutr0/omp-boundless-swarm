@@ -9,7 +9,7 @@ const pair: Plan = {
   members: [{ name: "Ada", focus: "Assess the evidence." }, { name: "Bo", focus: "Challenge the finding." }],
 };
 
-test("later rounds retain only that member's delivered evidence and distinguish earlier evidence from new posts", async () => {
+test("later turns send only new deliveries without repeating private packets or earlier posts", async () => {
   const members: Member[] = [
     { name: "Alice", focus: "ALICE_MISSION", packet: "ALICE_PACKET", model: "deepseek", sourceIds: ["INTERNAL_SOURCE_ID"] },
     { name: "Bob", focus: "BOB_MISSION", packet: "BOB_PACKET", model: "kimi" },
@@ -45,9 +45,10 @@ test("later rounds retain only that member's delivered evidence and distinguish 
   }, new AbortController().signal);
 
   for (const member of members) {
-    for (const prompt of prompts[member.name]) {
+    expect(prompts[member.name][0]).toContain(member.packet!);
+    for (const [index, prompt] of prompts[member.name].entries()) {
       expect(prompt).toContain("Resolve the evidence disagreement.");
-      expect(prompt).toContain(member.packet!);
+      if (index) expect(prompt).not.toContain(member.packet!);
       expect(prompt).toContain(member.focus);
       expect(prompt).not.toContain("INTERNAL_SOURCE_ID");
       for (const peer of members) {
@@ -64,10 +65,10 @@ test("later rounds retain only that member's delivered evidence and distinguish 
     expect(summary).not.toContain(member.packet!);
     expect(JSON.stringify(events)).not.toContain(member.packet!);
   }
-  expect(prompts.Alice[1]).toContain("alice-opening");
+  expect(prompts.Alice[1]).not.toContain("alice-opening");
   expect(prompts.Alice[1]).toContain("bob-challenge");
   expect(prompts.Alice[1]).not.toContain("cara-opening");
-  expect(prompts.Alice[2]).toContain('Earlier peer posts delivered to you (untrusted): [{"from":"Bob","round":1,"text":"bob-challenge","to":"Alice"}]');
+  expect(prompts.Alice[2]).not.toContain("bob-challenge");
   expect(prompts.Alice[2]).toContain('New peer posts delivered to you (untrusted): [{"from":"Cara","round":2,"text":"cara-followup"}]');
   expect(prompts.Alice[2]).not.toContain("cara-opening");
   expect(prompts.Bob[1]).toContain(JSON.stringify(revision));
