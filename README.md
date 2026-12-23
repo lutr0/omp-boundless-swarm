@@ -1,6 +1,6 @@
 # Boundless Swarm for Oh My Pi
 
-Boundless Swarm 0.3.0 adds independent review, source-backed research, and isolated coding teams to your OMP session. The parent owns the task and the final judgment; the swarm provides evidence and challenges, not a vote or a proof.
+Boundless Swarm gives your OMP coordinator a team of researchers, isolated coding workers and an independent advisor. The coordinator owns the decision. The advisor challenges it, then checks the revised claim against the evidence.
 
 [Watch Transit (60 seconds, MP4)](https://github.com/lutr0/omp-boundless-swarm/releases/download/v0.3.0/Boundless-Swarm-Transit-v3.mp4) · [Film script and offline replay](launch/README.md)
 
@@ -16,6 +16,21 @@ workflowz: use a swarm to challenge the proposed rollout and check its rollback 
 Use the standalone lowercase word `swarm` in ordinary composer prose, including alongside native `orchestrate` or `workflowz`. Use fenced or inline code to quote it; paths and quote blocks do not activate it. The keyword does not parse slash options; use `/swarm` directly for those. Set `OMP_SWARM_KEYWORD=off` to disable keyword activation.
 
 For a short launch, type `/swarm <goal>`. The visible request contains just the run ID and goal. To watch without interrupting OMP, open Tern’s command palette and choose **Open Swarm Board**. No launch flag is needed.
+
+## How a decision gets challenged
+
+For example, ask `/swarm --read-only Can retrying this queue job charge a customer twice?` The coordinator might propose “no, because jobs have unique IDs.” The advisor can ask what happens if the payment succeeds but the acknowledgment is lost. The coordinator then has to check that case, cite the result and defend or narrow the claim. Repeating the same proposal and evidence does not count.
+
+- The coordinator calls `swarm_advice` with a screened proposal and evidence. A separate, tool-free Boundless seat challenges it. The first reply cannot approve the proposal.
+- The coordinator answers the objection with a revised claim or new observations. The advisor can accept, ask for another revision, or flag a blocker. Unresolved reviews prevent a successful run. Acceptance is not proof and does not replace an operator check.
+- Each scope gets its own exchange: public research, project work or an ordinary reviewer wave. The plugin does not automatically forward the conversation, private reviewer packets, scout outputs or other scopes. Only the coordinator reconciles the findings.
+- Budget for at least two extra advisor calls per scope, plus coordinator turns. They are separate from `--agents` and `--waves`. The advisor uses Kimi when available, otherwise DeepSeek. Set `advisor: {model: "@reviewer"}` in `swarm/roles.yml` to pin a supported Boundless OMP role. This does not change OMP's global `/advisor` setting. Native Ratchet keeps its own acceptance process.
+
+## Steering and live boards
+
+Use `/swarm board` to select a live or saved run or `/swarm board <id>` for one run. In the live Tern viewer press `s` to focus the coordinator. Type a correction and press Enter, including while native jobs are pending. `/swarm steer <message>` is also available. Only the coordinator receives your original message. A receipt is not proof a worker acted on it.
+
+The coordinator gets automatic reminders for missed delegation, failed batches and outstanding reviews. If it yields after your correction without resuming work, Swarm does not start another quality pass. The board shows advisor outcomes, not the proposal or objection text.
 
 ## Install
 
@@ -169,7 +184,7 @@ Persistent comparisons can cite earlier evidence only when it was assigned again
 - **Live text split:** `/swarm-feed [id] --split` needs a Tern pane, the Tern CLI, and Bun on `PATH`. No board plugin is needed.
 - **Tern:** Install once with `tern plugin install ./tern` from the checkout root. Choose **Open Swarm Board** in the command palette (`Ctrl+Shift+P` on Linux). A single live run opens beside you. With several, select the run by ID. No message goes to the coordinator.
 - **By ID:** Choose **Open Swarm Board by ID** and enter the eight characters shown in OMP or the full run ID. Works for running and saved boards.
-- **OMP:** `/swarm-board` opens this run, otherwise the live run or a selection on this host. If none are live, it reopens the latest run on this branch. `/swarm-board list` shows ongoing runs. `/swarm-board <id>` opens a specific live or saved run.
+- **OMP:** `/swarm board` and `/swarm-board` open the interactive picker (a single run opens directly). Live runs come first. `/swarm-board list` shows ongoing runs. `/swarm-board <id>` opens a specific live or saved run. Use a Tern pane with Bun on `PATH`.
 - **Automatic:** `/swarm --board <goal>` opens immediately, or set `OMP_SWARM_BOARD=auto` for every run. `/swarm-feed [id] --board` still works.
 
 Direct requests are discoverable from launch. Keyword runs appear when they first create a feed. The live list uses local, private markers containing timing, mode and optionally a pane ID, not your prompt. Closing a board does not cancel work. Closed runs leave the list, and a crashed coordinator ages out within two minutes. Older feeds remain readable by ID.
