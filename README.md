@@ -124,6 +124,15 @@ Budget for 64 opening model turns, plus one turn per reviewer who receives a new
 
 ### Delegate by outcome
 
+For broad work the default is to open all independent lines of investigation together. Ask `/swarm --research Compare queue designs under retries, restarts and regional outages`. The coordinator can submit these as three **tracks** in one call. Each track launches four tool-free reviewers:
+
+- An **analyst** proposes a baseline. A **critic** starts independently, then attacks that proposal.
+- A **dreamer** proposes a non-obvious rival and predicts where it should win. A **tester** designs a way to disprove it. The coordinator checks the prediction before treating it as evidence.
+
+Thirteen questions can launch 52 reviewers without writing 52 briefs. The coordinator chooses how many questions to split out. Each team shares only the evidence IDs assigned to its track at launch. An opening handoff sends a post, not the sender's packet. Reviewers can address other peers; one-round reviews skip handoffs. Use explicit members for individual private packets or a pinned roster. Duplicate questions with the same evidence in one track list are rejected.
+
+The coordinator keeps the full objective in native Todo, directs corrections to the same active owners, and recruits more specialists when new work appears. It checks the combined result rather than accepting worker reports. With `--goal`, Swarm also blocks premature native goal completion while required work, checks or advisor objections remain open. It doesn't silently turn on Vibe mode, start a second loop, or bypass OMP's own isolation and concurrency settings.
+
 Start with a goal, not a roster. The parent can choose a `role` for each reviewer unless you pinned `--roles`. For example, have an analyst send its opening finding to a `tester` with `handoff: "BoundaryTests"`, where `BoundaryTests` is the tester's member name. The tester designs a discriminating check; tool-free reviewers never run tests. For independent cross-review, pair complementary specialists or arrange a cycle. The recipient gets the post, not the sender's packet. A handoff needs another round; `@parent:` remains parent-only. Failed deliveries and worker errors leave the run marked failed even when partial findings are available.
 
 Native scout and builder batches claim their workstream names while active. The parent can use `swarm_work` after compaction or before reassigning work to see owners, expected counts, worker states and batch patch status. Set `includeSettled: true` for finished batches too. This index lasts for the current run, excludes task bodies and results, and is not a file lock. Identical concurrent builder tickets in the same context are refused; the parent still needs to partition paths and verify the integrated result. A missing receipt or unconfirmed patch is not success. Keep completed work and reassign only uncovered checks.
@@ -150,7 +159,7 @@ swarm-builder:
 /swarm --roles=analyst,latency,critic --board Compare the two queue designs
 ```
 
-Without `--roles`, including with the `swarm` keyword, the parent can choose roles per assignment. Omitted roles default to `analyst` for the first member, `critic` for the last, and `reviewer` (`extractor` for research) in between. Override any profile by name. New discussion profiles need `instructions`. These go to the assigned Boundless worker, not directly to the router or board. Keep them free of sensitive information. Profiles don't grant tools or remove the independent research challenge.
+Without `--roles`, including with the `swarm` keyword, the parent can choose roles per assignment. On an explicit member list, omitted roles default to `analyst` first and `critic` last. Middle seats rotate through `reviewer`, `tester`, `dreamer` (in research: `extractor`, `dreamer`, `tester`). Override any profile by name. New discussion profiles need `instructions`. These go to the assigned Boundless worker, not directly to the router or board. Keep them free of sensitive information. Profiles don't grant tools or remove the independent research challenge.
 
 For native `swarm-builder`, `swarm-project` and `swarm-web`, only `model` is supported here (`deepseek`, `kimi`, `qwen`, `abliterated` or an OMP role resolving to one). Native agents do not switch models in response to refusals. To customize their instructions, use OMP’s native `agents/<name>.md` in the agent directory, starting from the matching file in this package's `agents/`. OMP's nearer project definitions take precedence. Start a new session after changing native agent definitions. Swarm still checks the provider, tools and isolation independently.
 
