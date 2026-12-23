@@ -70,8 +70,9 @@ local function empty(title, detail, icon, tone, children)
 	return node("empty", { key = "empty", title = title, text = detail, icon = icon, tone = tone }, children)
 end
 
-local function number(value)
-	return { span(tostring(value), "mono") }
+-- Tern kv accepts a string or a list of spans, not a bare styled span.
+local function fact(label, value, tone)
+	return { label, { span(tostring(value), tone or "mono") } }
 end
 
 local function time(at, full)
@@ -190,7 +191,7 @@ end
 
 local function tabs(state, compact)
 	local data = state.data
-	local counts = { feed = #data.stream, agents = #data.agents, timeline = #data.events, routes = #data.edges, evidence = #data.blockers }
+	local counts = { feed = #data.stream, agents = #data.agents, timeline = #data.events, routes = #data.edges, evidence = #data[state.evidence] }
 	local items = {}
 	for _, id in ipairs(nav.tabs) do
 		table.insert(items, { id = id, label = (if compact then small_tabs else tab_words)[id],
@@ -270,7 +271,7 @@ local function list(state, entries, selection)
 			if item.role then table.insert(name, span("  ·  " .. item.role, "muted")) end
 			table.insert(rows, { id = tostring(item.id), cells = { name,
 				{ text = status[1], dot = status[2], tone = status[2] },
-				if item.state == "running" and item.assignment then item.assignment else (item.last_state or item.last).summary,
+				stream.doing(item),
 				tostring(item.posts) } })
 		end
 	elseif tab == "routes" then
@@ -285,7 +286,14 @@ local function list(state, entries, selection)
 		for _, event in ipairs(entries) do
 			local style = event_style(event)
 			local summary = { span(endpoint(event.from, event.author), "strong") }
-			if event.summary ~= "" then table.insert(summary, span("  ·  " .. event.summary, "muted")) end
+			if event.summary ~= "" then
+				table.insert(summary, span("  ·  " .. event.summary, "muted"))
+			elseif event.kind == "route" then
+				local _, _, targets, channel = stream.delivery(state.data, event)
+				local destination = if targets then " → " .. targets[1] .. (if #targets > 1 then " +" .. (#targets - 1) else "")
+					else "  ·  " .. channel
+				table.insert(summary, span(destination, "muted"))
+			end
 			table.insert(rows, { id = tostring(event.id), cells = {
 				time(event.at, false), { text = style[1], dot = style[2], tone = style[2] }, summary,
 			} })
@@ -306,17 +314,21 @@ local function details(state, item, wide, keyboard)
 		heading, meta, icon = item.label, item.role or "Worker", "user"
 		tone = status[2]
 		local facts = {
-			{ "State", span(status[1], status[2]) },
-			{ "Model", span(item.model or "Not reported", "mono") },
-			{ "Routes", span(item.sent .. " delivered · " .. item.received .. " received", "mono") },
-			{ "Last seen", span(time(item.last.at, true), "mono") },
+			fact("State", status[1], status[2]),
+			fact("Model", item.model or "Not reported"),
+			fact("Posts", item.posts),
+			fact("Routes", item.sent .. " delivered · " .. item.received .. " received"),
+			fact("Last seen", time(item.last.at, true)),
 		}
+		if item.wave then table.insert(facts, fact("Wave", item.wave)) end
 		table.insert(body, ui.kv(facts))
 		if item.assignment then
 			table.insert(body, ui.rule("Assignment"))
 			table.insert(body, text("assignment", item.assignment))
 		end
-		if item.last_state then table.insert(body, text("activity", item.last_state.summary, "muted")) end
+		if item.last_state and item.last_state.summary ~= "" then
+			table.insert(body, text("activity", item.last_state.summary, "muted"))
+		end
 		if item.last_post and item.last_post.text ~= "" then
 			table.insert(body, ui.rule("Latest report"))
 			table.insert(body, text("report", item.last_post.summary, nil, { lines = 5 }))
@@ -330,9 +342,10 @@ local function details(state, item, wide, keyboard)
 		local last = item.events[#item.events]
 		heading, meta, icon, tone = "Directed delivery", "Peer routing", "branch", "info"
 		table.insert(body, ui.kv({
-			{ "From", endpoint(item.from, item.sender) }, { "To", endpoint(item.to, item.recipient) }, { "Delivered", number(#item.events) },
-			{ "First seen", span(time(item.events[1].at, true), "mono") },
-			{ "Last seen", span(time(last.at, true), "mono") },
+			{ "From", endpoint(item.from, item.sender) }, { "To", endpoint(item.to, item.recipient) },
+			fact("Delivered", #item.events),
+			fact("First seen", time(item.events[1].at, true)),
+			fact("Last seen", time(last.at, true)),
 		}))
 		local original = nav.original(state.data, last)
 		if original.text ~= "" then
@@ -344,13 +357,13 @@ local function details(state, item, wide, keyboard)
 		local kind = event_words[item.kind]
 		heading, icon, tone = kind[1], kind[3], event_style(item)[2]
 		meta = { span("#" .. item.id, "mono"), span("  ·  " .. endpoint(item.from, item.author), "muted") }
-		local facts = { { "Time", span(time(item.at, true), "mono") } }
-		if item.round > 0 then table.insert(facts, { "Round", number(item.round) }) end
-		if item.wave then table.insert(facts, { "Wave", number(item.wave) }) end
+		local facts = { fact("Time", time(item.at, true)) }
+		if item.round > 0 then table.insert(facts, fact("Round", item.round)) end
+		if item.wave then table.insert(facts, fact("Wave", item.wave)) end
 		local status = lifecycle_state(item)
-		if status then table.insert(facts, { "State", span(state_words[status][1], state_words[status][2]) }) end
+		if status then table.insert(facts, fact("State", state_words[status][1], state_words[status][2])) end
 		if item.role then table.insert(facts, { "Role", item.role }) end
-		if item.model then table.insert(facts, { "Model", span(item.model, "mono") }) end
+		if item.model then table.insert(facts, fact("Model", item.model)) end
 		local receipt
 		if item.kind == "post" or item.kind == "route" then
 			local original, route, targets, channel = stream.delivery(state.data, item)

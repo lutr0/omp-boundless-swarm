@@ -198,6 +198,77 @@ plugins expect "2 of 24 directed links near the selected sender."
 `);
 }, 35000);
 
+boardSmoke("inspectors show styled field values and keep the model that produced each post", () => {
+	const events = [
+		{ kind: "state", from: "Tester2", state: "queued", text: "Queued.", role: "tester", model: "deepseek", assignment: "Check the cutoff." },
+		{ kind: "post", from: "Tester2", round: 1, text: "First observation.", via: "direct" },
+		{ kind: "state", from: "Tester2", state: "running", round: 2, model: "boundless/alternate", text: "Rechecking." },
+		{ kind: "route", from: "Tester2", round: 1, via: "direct", text: "", recipients: ["Critic2"] },
+		{ kind: "state", from: "Swarm", state: "review", text: "Checking assumptions." },
+	].map((event, i) => ({ at: 1700000000000 + i * 1000, wave: 1, round: 0, ...event }));
+	playBoard(events, `plugins expect "First observation."
+key Tab
+plugins expect "boundless/alternate"
+plugins expect "1 delivered · 0 received"
+plugins expect "2023-11-14 22:13:23 UTC"
+key Down
+plugins expect "Not reported"
+plugins expect "0 delivered · 1 received"
+key Tab
+plugins expect "2023-11-14 22:13:23 UTC"
+key Tab
+plugins expect "2023-11-14 22:13:24 UTC"
+key Down
+plugins expect "2023-11-14 22:13:23 UTC"
+plugins expect "deepseek"
+plugins expect "First observation."
+key Down
+plugins expect "2023-11-14 22:13:22 UTC"
+plugins expect "boundless/alternate"
+key Down
+plugins expect "2023-11-14 22:13:21 UTC"
+plugins expect "deepseek"
+key Tab
+plugins expect "Checking assumptions."
+plugins expect "2023-11-14 22:13:24 UTC"
+`, "1322x927@1");
+}, 35000);
+
+boardSmoke("a late receipt naming the old model cannot reassign a worker's next post", () => {
+	const events = [
+		{ kind: "post", round: 1, role: "tester", model: "old-model", text: "Initial check." },
+		{ kind: "state", round: 2, state: "running", role: "critic", model: "current-model", text: "Rechecking." },
+		{ kind: "route", round: 1, role: "tester", model: "old-model", recipients: ["Analyst"], text: "" },
+		{ kind: "post", round: 2, text: "Second check." },
+	].map((event, i) => ({ at: 1700000000000 + i * 1000, wave: 1, from: "Verifier", ...event }));
+	playBoard(events, `plugins expect "Second check."
+key Tab
+plugins expect "2023-11-14 22:13:23 UTC"
+plugins expect "current-model"
+key Tab
+plugins expect "2023-11-14 22:13:22 UTC"
+key Tab
+plugins expect "2023-11-14 22:13:23 UTC"
+plugins expect "critic"
+plugins expect "current-model"
+`, "1322x927@1");
+}, 35000);
+
+boardSmoke("a worker's error stays visible in a narrow roster after an inbound delivery", () => {
+	playBoard([
+		{ kind: "error", from: "Trace", round: 1, at: 1700000000000, text: "Delivery failed." },
+		{ kind: "route", from: "Source", round: 1, at: 1700000001000, text: "", recipients: ["Trace"] },
+		{ kind: "error", from: "Source", round: 1, at: 1700000002000, text: "Another problem." },
+	], `plugins expect "Activity feed"
+key Tab
+plugins expect "Worker state is reported"
+plugins expect "Delivery failed."
+key Enter
+plugins expect "0 delivered · 1 received"
+plugins expect "2023-11-14 22:13:21 UTC"
+`, "640x800@1");
+}, 35000);
+
 boardSmoke("historical successful closures with failed deliveries show the issue in the header", () => {
   playBoard([
     { kind: "error", from: "Trace", round: 1, at: 1700000000000, text: "Delivery failed." },

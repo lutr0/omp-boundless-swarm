@@ -145,6 +145,7 @@ local function pair_receipt(scope, event)
 		by_round[event.round] = nil
 		event.post_id = post.id
 		post.route_id = event.id
+		return post
 	end
 end
 
@@ -224,10 +225,19 @@ local function add(data, event)
 			or (event.wave ~= nil and (event.round > 0 or discussion_chatter[event.text]))))
 		or (coordinator and kind == "error" and event.round == 0 and event.wave == nil)
 	local a = if control then nil else agent(data, scope, event.from)
+	local original
+	if kind == "route" or kind == "post" then original = pair_receipt(scope, event) end
 	if a then
 		event.author = a
-		a.role = event.role or a.role
-		a.model = event.model or a.model
+		-- A receipt describes its original turn, not a worker reassignment.
+		if original then
+			event.role = event.role or original.role
+			event.model = event.model or original.model
+		else
+			a.role = event.role or a.role
+			a.model = event.model or a.model
+			event.role, event.model = a.role, a.model
+		end
 		a.last = event
 		table.insert(a.events, event)
 	end
@@ -240,9 +250,7 @@ local function add(data, event)
 			table.insert(a.posts_list, event)
 		end
 		if coordinator and control then table.insert(data.delivery, event) end
-		pair_receipt(scope, event)
 	elseif kind == "route" then
-		pair_receipt(scope, event)
 		deliver(data, scope, event, a)
 		visible = event.post_id == nil
 	elseif kind == "state" then

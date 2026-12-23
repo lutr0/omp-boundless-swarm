@@ -50,35 +50,40 @@ local function status(a)
 	return node("badge", { key = "status", text = words[a.state] or "Seen", tone = tones[a.state] or "muted" })
 end
 
-local function doing(a)
-	if a.state == "unconfirmed" then return "No final worker update" end
-	if a.state == "cancelled" and a.last_state and a.last_state.state ~= "cancelled" then return "Run cancelled" end
-	local last = a.last_state
-	if last and a.state ~= "queued" and (a.state ~= "running" or last.text:match("^Using ")) and a.state ~= "review" then
-		return last.summary
+function M.doing(a)
+	local last, post, issue = a.last_state, a.last_post, a.last_problem
+	if issue and issue.summary ~= "" and (not last or issue.id >= last.id) and (not post or issue.id > post.id) then
+		return issue.summary
 	end
-	if a.state == "review" and a.last_post then return a.last_post.summary end
+	if a.state == "unconfirmed" then return "No final worker update" end
+	if a.state == "cancelled" and last and last.state ~= "cancelled" then return "Run cancelled" end
+	if last and last.summary ~= "" and a.state ~= "queued" and a.state ~= "review"
+		and (a.state ~= "running" or last.text:match("^Using ")) then return last.summary end
+	if a.state == "review" and post and post.summary ~= "" then return post.summary end
 	if a.assignment then return a.assignment end
 	if last and last.summary ~= "" then return last.summary end
-	return if a.last_post then a.last_post.summary else "No activity reported"
+	return if post and post.summary ~= "" then post.summary else "No activity reported"
+end
+
+local function identity(a)
+	return (a.role or "Worker") .. (if a.model then " · " .. a.model else "")
 end
 
 local function person(key, a, selected, act)
-	local activity = doing(a)
-	local identity = a.role or "Worker"
-	if a.model then identity ..= " · " .. a.model end
+	local activity = M.doing(a)
+	local description = identity(a)
 	return col(key, {
 		row("title", {
 			avatar(a),
 			col("identity", {
 				text("name", a.label, "sw-name", 1),
-				text("meta", identity, "sw-meta", 1),
+				text("meta", description, "sw-meta", 1),
 			}, { grow = 1, min = { w = 0 }, gap = "none" }),
 			status(a),
 		}),
 		text("work", activity, "sw-task", 2),
 	}, { role = if selected then "sw-agent-current" else "sw-agent", actions = { click = act },
-		aria = a.label .. ", " .. (words[a.state] or "Seen") .. ", " .. activity, title = identity .. " · " .. activity })
+		aria = a.label .. ", " .. (words[a.state] or "Seen") .. ", " .. activity, title = description .. " · " .. activity })
 end
 
 local function roster(state, compact)
@@ -169,6 +174,7 @@ end
 local function worker_summary(a)
 	local items = {
 		row("heading", { label("name", a.label, "sw-heading"), status(a) }, { justify = "between", wrap = true }),
+		text("identity", identity(a), "sw-meta"),
 		text("numbers", string.format("%d %s    ·    %d delivered    ·    %d received", a.posts, if a.posts == 1 then "post" else "posts", a.sent, a.received), "sw-meta"),
 	}
 	if a.assignment then table.insert(items, text("assignment", a.assignment, "sw-task")) end
@@ -213,15 +219,19 @@ local function inspector(state, event, many)
 	local rows = { label("label", if receipt and targets then "Delivery trace" else "Event details", "sw-heading") }
 	if not many then table.insert(rows, button("back", "Back to feed", "back"))
 	elseif state.pin then table.insert(rows, button("resume", "Unpin", "latest")) end
+	local context = { "#" .. post.id, stamp(post.at) .. " UTC", channel }
+	if post.wave then table.insert(context, "Wave " .. post.wave) end
+	if post.round > 0 then table.insert(context, "Round " .. post.round) end
 	local items = { row("head", rows, { justify = "between", wrap = true }),
-		text("context", string.format("#%d   ·   %s UTC   ·   %s", post.id, stamp(post.at), channel), "sw-meta") }
+		text("context", table.concat(context, "   ·   "), "sw-meta") }
 	if state.focus and state.feed == "received_list" then
 		table.insert(items, text("inbox", "Received by " .. state.focus.label, "sw-name"))
 	end
 	local author = post.author
 	if author then
 		table.insert(items, row("origin", { avatar(author), col("who", {
-			text("name", author.label, "sw-name"), text("meta", "Sender", "sw-meta"),
+			text("name", author.label, "sw-name"),
+			text("meta", if post.role or post.model then identity(post) else "Sender", "sw-meta"),
 		}, { gap = "none", grow = 1, min = { w = 0 } }), button("focus", "Focus", "agent:" .. author.id) }, { role = "sw-origin" }))
 	else table.insert(items, text("from", post.from, "sw-name")) end
 	local count = M.recipient_count(receipt)
@@ -246,8 +256,10 @@ local function inspector(state, event, many)
 		for i = (page - 1) * size + 1, math.min(#targets, page * size) do
 			local a = projection.worker(data, targets[i], wave)
 			local name = if a then a.label else targets[i]
-			local line = { label("branch", if i == #targets then "└─→" else "├─→", "sw-arrow"),
-				col("who", { text("name", name, "sw-name"), text("note", if a then doing(a) else "No worker activity", "sw-meta", 2) },
+			local branch = label("branch", if i == #targets then "└─→" else "├─→", "sw-arrow")
+			branch.p.min = { w = "4ch" }
+			local line = { branch,
+				col("who", { text("name", name, "sw-name"), text("note", if a then M.doing(a) else "No worker activity", "sw-meta", 2) },
 					{ grow = 1, min = { w = 0 }, gap = "xs" }) }
 			if a then table.insert(line, status(a)) end
 			table.insert(items, row("to" .. i, line, { role = "sw-recipient", actions = if a then { click = "inbox:" .. a.id .. ":" .. receipt.id } else nil,
