@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { installScouts, isPublicUrl } from "../extensions/lib/scouts";
+import { type AdvicePlan, advisorTurn, scriptedAdvice } from "./advisor-fixture";
 
 const web = "swarm-web";
 const project = "swarm-project";
@@ -226,6 +227,16 @@ nativeTest("native asynchronous project scouts stay owned through operator steer
   }));
   const completion = "All eight project observations verified.";
   const steer = "Check all eight observations before signing off.";
+  const advicePlan: AdvicePlan = {
+    opening: { candidate: "All eight observations were received.", evidence: "Eight assigned scout reports are in scope." },
+    objection: "Eight reports could duplicate an observation. Check each numbered report against its assigned file.",
+    revision: {
+      candidate: "Each of the eight assigned files produced its corresponding numbered observation.",
+      evidence: "The reported observation numbers cover one through eight without repeats.",
+      response: "Checked the distinct numbered observations rather than tallying messages.",
+    },
+  };
+  const advisorPhases: string[] = [];
   let coordinatorReceived = false;
   let soloSteps = 0;
   let autoSteered = false;
@@ -239,8 +250,8 @@ nativeTest("native asynchronous project scouts stay owned through operator steer
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
-      const { model, messages } = await request.json() as {
-        model: string; messages: { role: string; content?: unknown; tool_call_id?: string }[];
+      const { model, messages, tools } = await request.json() as {
+        model: string; messages: { role: string; content?: unknown; tool_call_id?: string }[]; tools?: unknown[];
       };
       const respond = (delta: { content?: string; tool_calls?: unknown[] }) => {
         const chunk = { id: "chatcmpl-scout-fixture", object: "chat.completion.chunk", created: 1, model,
@@ -250,6 +261,20 @@ nativeTest("native asynchronous project scouts stay owned through operator steer
       const call = (id: string, name: string, args: object) => respond({ tool_calls: [{
         index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) },
       }] });
+      const adviceStep = advisorTurn(messages);
+      if (adviceStep?.kind === "request") {
+        if (!adviceStep.text.includes("Scope: project")) throw new Error("Expected the project advisor");
+        advisorPhases.push(adviceStep.phase);
+      }
+      const advice = scriptedAdvice(adviceStep, tools, advicePlan);
+      if (advice?.call) {
+        const transcript = JSON.stringify(messages);
+        if (!scouts.every(({ evidence }) => transcript.includes(evidence))) {
+          throw new Error("The advisor gate opened before the scout deliveries settled");
+        }
+        return call(`fixture_advice_${messages.length}`, "swarm_advice", advice.call);
+      }
+      if (advice?.content && adviceStep?.kind === "request") return respond({ content: advice.content });
       if (model === deepseek.id) {
         rawSteerForwarded ||= JSON.stringify(messages).includes(steer);
         // A blocking task could not return its scheduling receipt while the scouts are held here.
@@ -296,7 +321,14 @@ nativeTest("native asynchronous project scouts stay owned through operator steer
         if (!indexed) return respond({ content: `Unexpected native assignment index: ${index}` });
       }
       const transcript = JSON.stringify(messages);
-      if (scouts.every(({ evidence }) => transcript.includes(evidence))) return respond({ content: completion });
+      if (scouts.every(({ evidence }) => transcript.includes(evidence))) {
+        // Merely waiting or asking for status after a steer is not permission
+        // to resume. Check a reported observation against the original file.
+        if (!messages.some(message => message.tool_call_id === "verify_observation")) {
+          return call("verify_observation", "read", { path: scouts[0].path });
+        }
+        return respond({ content: completion });
+      }
       if (++waits > scouts.length * 2) throw new Error("Native wait did not deliver every scout observation");
       return call(`fixture_wait_${waits}`, "wait", { i: "Joining project scouts" });
     },
@@ -359,6 +391,7 @@ nativeTest("native asynchronous project scouts stay owned through operator steer
     expect(autoSteered).toBe(true);
     expect(coordinatorReceived).toBe(true);
     expect(rawSteerForwarded).toBe(false);
+    expect(advisorPhases).toEqual(["challenge", "reassess"]);
 
     const feedDir = join(dir, ".omp/agent/swarm");
     const feeds = (await readdir(feedDir)).filter(file => file.endsWith(".swarm"));
@@ -366,7 +399,8 @@ nativeTest("native asynchronous project scouts stay owned through operator steer
     const events = (await Bun.file(join(feedDir, feeds[0])).text()).trim().split("\n")
       .map(line => JSON.parse(line) as { kind: string; from: string; role?: string; state?: string });
     expect(JSON.stringify(events)).not.toContain(steer);
-    expect(events.filter(event => "text" in event && String(event.text).startsWith("Auto-steer"))).toHaveLength(1);
+    const reminders = events.flatMap(event => "text" in event && String(event.text).startsWith("Auto-steer") ? [event.text] : []);
+    expect(reminders).toEqual([expect.stringContaining("no review wave or native swarm batch completed"), "Auto-steer · advisor review outstanding (project)"]);
     expect(events.filter(event => event.kind === "state" && event.from === "Swarm" &&
       "text" in event && event.text === "Operator steer received by coordinator")).toHaveLength(1);
     const states = events.filter(event => event.kind === "state" && event.role === project);

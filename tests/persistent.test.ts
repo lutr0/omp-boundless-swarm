@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { type AdvicePlan, type AdvisorScope, type FixtureMessage, type ScopePlans, advisorTurn, scriptedAdvice } from "./advisor-fixture";
 
 // Real OMP sessions and Agent Hub. Only the model transports are fixtures.
 test.each([false, true])("persistent comparisons preserve earlier coverage gaps across waves (partial opening: %s)", async partial => {
@@ -19,6 +20,8 @@ test.each([false, true])("persistent comparisons preserve earlier coverage gaps 
     async fetch(req) {
       const body = await req.json();
       const { messages, model, tools } = body;
+      const advice = fixtureAdvice(model, messages, tools, versionAdvice);
+      if (advice) return advice;
       const worker = model !== "parent";
       let delta;
       if (worker) {
@@ -130,6 +133,8 @@ test.each(["absent", "unsaved", "recovered", "inconclusive", "blocked", "setup r
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { messages, model, tools } = await req.json();
+      const advice = fixtureAdvice(model, messages, tools, versionAdvice);
+      if (advice) return advice;
       if (model !== "parent") {
         workers++;
         return fixtureChunk(model, { role: "assistant", content: "Version 1 allows ten items [S1]." });
@@ -204,11 +209,14 @@ test.each(["stalled", "edited", "failed edit", "volatile diagnostics", "read-onl
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { messages, model, tools } = await req.json();
+      const prompt = JSON.stringify(messages);
+      leaked ||= prompt.includes(stdoutMarker) || prompt.includes(stderrMarker);
+      const advice = fixtureAdvice(model, messages, tools, verificationAdvice);
+      if (advice) return advice;
       if (model !== "parent") return fixtureChunk(model, { role: "assistant", content: "Check the initial value." });
       if (!tools || !messages.some((m: { role: string }) => m.role === "user")) {
         return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
       }
-      const prompt = JSON.stringify(messages);
       userPrompt ||= JSON.stringify(messages.find((m: { role: string }) => m.role === "user").content);
       coordinatorContext ||= prompt;
       if (!started) {
@@ -222,7 +230,6 @@ test.each(["stalled", "edited", "failed edit", "volatile diagnostics", "read-onl
         return fixtureChunk(model, { role: "assistant", tool_calls: [{ index: 0, id: "initial_edit", type: "function",
           function: { name: "write", arguments: JSON.stringify({ path: "repair.txt", content: "initial" }) } }] });
       }
-      leaked ||= prompt.includes(stdoutMarker) || prompt.includes(stderrMarker);
       let delta;
       const attempt = repairs + 1;
       if (prompt.includes(`Repair attempt ${attempt}.`)) {
@@ -270,6 +277,12 @@ test.each(["stalled", "edited", "failed edit", "volatile diagnostics", "read-onl
     const events = board.trim().split("\n").map(line => JSON.parse(line));
     expect(events.filter(event => event.kind === "close").map(event => event.state)).toEqual([edited ? "complete" : "failed"]);
     expect(events.filter(event => event.text === "Running operator check")).toHaveLength(review ? 1 : edited || oscillating ? 3 : 2);
+    if (edited) {
+      const accepted = "Advisor accepted [review]";
+      const check = "Running operator check";
+      expect(events.filter(event => event.kind === "state" && (event.text === accepted || event.text === check))
+        .map(event => event.text)).toEqual([accepted, check, accepted, check, accepted, check]);
+    }
     expect(leaked).toBe(false);
     const reported = out + err + feed + board;
     expect(reported).not.toContain(stdoutMarker);
@@ -320,6 +333,8 @@ test.each([
       const { messages, model, tools } = await req.json() as {
         messages: { role: string; content: unknown }[]; model: string; tools?: unknown[];
       };
+      const advice = fixtureAdvice(model, messages, tools, scope => scope === "project" ? scheduleAdvice : releaseAdvice);
+      if (advice) return advice;
       if (model !== "parent") {
         const prompt = JSON.stringify(messages);
         const name = /You are (\w+),/.exec(prompt)?.[1] ?? "(unknown)";
@@ -407,6 +422,61 @@ test.each([
   }
 }, 16000);
 
+test("compact research dispatch fans out 13 questions into 52 reviewers with local challenges and no cross-track packets", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-tracks-"));
+  const sources = Array.from({ length: 13 }, (_, i) => ({
+    id: `S${i + 1}`, anchor: `spec.ts:${i + 1}`, excerpt: `baseline-${i + 1}: Tuesday`,
+  }));
+  const tracks = sources.map(source => ({ focus: `What can delay ${source.id}?`, sourceIds: [source.id] }));
+  const seen = new Map<string, string>();
+  let dispatched = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const { messages, model, tools } = await req.json();
+      const advice = fixtureAdvice(model, messages, tools, scheduleAdvice);
+      if (advice) return advice;
+      const text = JSON.stringify(messages);
+      if (model !== "parent") {
+        const [, name, round] = /You are (\w+), a reviewer\. This is round (\d+)/.exec(text)!;
+        seen.set(`${name}:${round}`, text);
+        return fixtureChunk(model, { role: "assistant", content: round === "1" ? `Hypothesis by ${name}.` : "@parent: Tested logically against the assigned baseline." });
+      }
+      if (!tools || !messages.some((message: FixtureMessage) => message.role === "user")) {
+        return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
+      }
+      if (dispatched) return fixtureChunk(model, { role: "assistant", content: "Initial evidence compared." });
+      dispatched = true;
+      return fixtureCall(model, "tracks", "swarm", {
+        goal: "Compare delays", tracks, members: null, rounds: 2,
+        research: { scope: "project", question: "Which deadlines are at risk?", sources },
+      });
+    },
+  });
+  try {
+    const [exit, out, err] = await runFixture(dir, server.url, "/swarm --research --waves=1 Compare delays", { direct: true });
+    expect(exit, out + err).toBe(0);
+    expect(seen.size, out + err).toBe(13 * 6);
+    for (const [key, text] of seen) {
+      const [, role, id, round] = /^([A-Za-z]+)(\d+):(\d+)$/.exec(key)!;
+      expect(text.match(/baseline-\d+:/g)).toEqual([`baseline-${id}:`]);
+      if (round === "1") expect(text).not.toContain("Hypothesis by");
+      else {
+        expect(["Tester", "Critic"]).toContain(role);
+        expect(text.match(/Hypothesis by \w+\./g)).toContain(`Hypothesis by ${role === "Tester" ? "Dreamer" : "Analyst"}${id}.`);
+      }
+    }
+    const feeds = join(dir, ".omp/agent/swarm");
+    const board = (await readdir(feeds)).find(file => file.endsWith(".swarm"))!;
+    const events = (await Bun.file(join(feeds, board)).text()).trim().split("\n").map(line => JSON.parse(line));
+    expect(events.filter(row => row.state === "queued" && row.role === "dreamer")).toHaveLength(13);
+    expect(events.at(-1)).toMatchObject({ kind: "close", state: "complete" });
+  } finally {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 16000);
+
 test("a missed peer delivery keeps usable findings but cannot close a native run as complete", async () => {
   const dir = await mkdtemp(join(tmpdir(), "swarm-partial-"));
   let turns = 0;
@@ -415,6 +485,8 @@ test("a missed peer delivery keeps usable findings but cannot close a native run
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { model, messages, tools } = await req.json();
+      const advice = fixtureAdvice(model, messages, tools, releaseAdvice);
+      if (advice) return advice;
       if (model !== "parent") return fixtureChunk(model, { role: "assistant",
         content: JSON.stringify(messages).includes("You are Dates,") ? "@Unknown: Please challenge." : "Verified the date." });
       if (!tools || !messages.some((m: { role: string }) => m.role === "user")) {
@@ -451,10 +523,15 @@ test.each(["/swarm Compare release dates", "Use a swarm to compare release dates
   const dir = await mkdtemp(join(tmpdir(), "swarm-repeat-"));
   let parentTurns = 0;
   let workers = 0;
+  const advisorPhases: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { messages, model, tools } = await req.json();
+      const adviceStep = advisorTurn(messages);
+      if (adviceStep?.kind === "request") advisorPhases.push(adviceStep.phase);
+      const advice = fixtureAdvice(model, messages, tools, releaseAdvice, adviceStep);
+      if (advice) return advice;
       if (model !== "parent") {
         workers++;
         return fixtureChunk(model, { role: "assistant", content: "The two release dates differ." });
@@ -478,10 +555,13 @@ test.each(["/swarm Compare release dates", "Use a swarm to compare release dates
     expect(exit, out + err).toBe(0);
     expect(workers).toBe(4);
     expect(parentTurns).toBe(4);
+    expect(advisorPhases).toEqual(["challenge", "reassess"]);
     const dirpath = join(dir, ".omp/agent/swarm");
     const boards = (await readdir(dirpath)).filter(file => file.endsWith(".swarm"));
     expect(boards).toHaveLength(1);
     const events = (await Bun.file(join(dirpath, boards[0])).text()).trim().split("\n").map(line => JSON.parse(line));
+    expect(events.filter(event => event.kind === "start" || event.kind === "state" && event.text === "Advisor accepted [review]")
+      .map(event => event.kind === "start" ? event.wave : event.text)).toEqual([1, 2, "Advisor accepted [review]"]);
     expect(events.at(-1)).toMatchObject({ kind: "close", state: "complete" });
   } finally {
     server.stop(true);
@@ -498,6 +578,8 @@ test("a short unflagged command discovers the live board and reassigns only the 
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { messages, model, tools } = await req.json();
+      const advice = fixtureAdvice(model, messages, tools, versionAdvice);
+      if (advice) return advice;
       if (model !== "parent") {
         models.push(model);
         return fixtureChunk(model, { role: "assistant", content: model.startsWith("deepseek/") ?
@@ -540,6 +622,192 @@ test("a short unflagged command discovers the live board and reassigns only the 
     await rm(dir, { recursive: true, force: true });
   }
 }, 16000);
+
+test.each(["missing", "ignored", "revised"] as const)("native advisor settlement: %s", async scenario => {
+  const dir = await mkdtemp(join(tmpdir(), "swarm-advisor-"));
+  const goalMarker = "cedar-window";
+  const packetMarker = "turquoise-pomegranate";
+  const rawGoal = `Resolve the request named ${goalMarker}.`;
+  const privatePacket = `The member-only identifier is ${packetMarker}.`;
+  const objection = "The table may describe a preview limit. Compare the stable entry before claiming a stable limit.";
+  const nextObjection = "A release label does not establish the unit. Verify whether the stable entry counts jobs or items.";
+  const finalRationale = "The stable entry explicitly counts items, so the remaining alternative is ruled out.";
+  const opening = { candidate: "The default limit is twenty.", evidence: "The fixture table reports a value of twenty." };
+  const revision = {
+    candidate: "The preview limit is twenty and the stable limit is ten.",
+    evidence: "The stable row reports ten; the preview row reports twenty.",
+    response: "Checked the stable row separately from the preview row.",
+  };
+  const stronger = {
+    candidate: "Stable permits ten items, while preview permits twenty items.",
+    evidence: "The stable row's unit column says items, not jobs.",
+    response: "Checked the unit column of the stable row rather than inferring the unit.",
+  };
+  const advisorRequests: { phase: string; text: string; transcript: string; tools?: unknown[] }[] = [];
+  const coordinatorSteps: string[] = [];
+  const workerPrompts: string[] = [];
+  let parentPrompt: string | undefined;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const { messages, model, tools } = await req.json() as {
+        messages: { role: string; content?: unknown }[]; model: string; tools?: unknown[];
+      };
+      const transcript = JSON.stringify(messages);
+      const step = advisorTurn(messages);
+      const answer = (content: string) => fixtureChunk(model, { role: "assistant", content });
+      if (step?.kind === "request") {
+        advisorRequests.push({ phase: step.phase, text: step.text, transcript, tools });
+        if (step.phase === "challenge") return answer(objection);
+        if (step.text.includes(stronger.response)) return answer("ACCEPT: " + finalRationale);
+        if (step.text.includes(revision.response)) return answer("REVISE: " + nextObjection);
+        return answer("BLOCKED: No reply addressed the objection.");
+      }
+      if (model !== "parent") {
+        workerPrompts.push(transcript);
+        return answer("The preview row is twenty; the stable row is ten.");
+      }
+      if (!tools || !messages.some(message => message.role === "user")) {
+        return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
+      }
+      if (step) {
+        const submit = (proposal: typeof opening) => fixtureCall(model, `proposal_${messages.length}`, "swarm_advice", {
+          scope: "review", ...proposal,
+        });
+        coordinatorSteps.push(step.kind === "reminder" ? "reminder" : step.verdict);
+        if (step.kind === "reminder") {
+          if (scenario === "missing" || transcript.includes(objection)) return answer("No advisor submission.");
+          return submit(opening);
+        }
+        if (step.verdict === "challenge") {
+          if (!step.text.includes(objection)) throw new Error("Coordinator did not receive the actual advisor objection");
+          return scenario === "ignored" ? answer("Not addressing the challenge.") : submit(revision);
+        }
+        if (step.verdict === "revise") {
+          if (!step.text.includes(nextObjection)) throw new Error("Coordinator did not receive the new objection");
+          return submit(stronger);
+        }
+        if (step.verdict === "accepted" && !step.text.includes(finalRationale)) throw new Error("Missing acceptance rationale");
+        return answer("Coordinator finished.");
+      }
+      if (!parentPrompt) {
+        parentPrompt = transcript;
+        return fixtureCall(model, "fixture_review", "swarm", {
+          goal: "Compare two fixture entries", rounds: 1,
+          members: [
+            { name: "Reader", focus: "Read the reported limits.", packet: privatePacket },
+            { name: "Critic", focus: "Look for a scope mismatch." },
+          ],
+        });
+      }
+      return answer("The two rows have different values.");
+    },
+  });
+  try {
+    const [exit, out, err] = await runFixture(dir, server.url, `/swarm --verify --waves=1 ${rawGoal}`, {
+      direct: true, check: `await Bun.write("check-ran", "yes")`,
+    });
+    const diagnostic = JSON.stringify({ exit, out, err, coordinatorSteps });
+    expect(exit, diagnostic).toBe(0);
+    expect(parentPrompt).toContain(goalMarker);
+    expect(workerPrompts.filter(prompt => prompt.includes(packetMarker))).toHaveLength(1);
+    const feeds = join(dir, ".omp/agent/swarm");
+    const boards = (await readdir(feeds)).filter(file => file.endsWith(".swarm"));
+    expect(boards).toHaveLength(1);
+    const events = (await Bun.file(join(feeds, boards[0])).text()).trim().split("\n").map(line => JSON.parse(line));
+    const completed = scenario === "revised";
+    expect(events.filter(event => event.kind === "close").map(event => event.state), diagnostic)
+      .toEqual([completed ? "complete" : "failed"]);
+    expect(await Bun.file(join(dir, "check-ran")).exists()).toBe(completed);
+    expect(advisorRequests.map(request => request.phase), diagnostic)
+      .toEqual(completed ? ["challenge", "reassess", "reassess"] : scenario === "ignored" ? ["challenge"] : []);
+    for (const request of advisorRequests) {
+      expect(request.tools?.length ?? 0).toBe(0);
+      expect(request.text).toContain("Scope: review");
+      expect(request.transcript).not.toContain(packetMarker);
+      expect(request.transcript).not.toContain(goalMarker);
+    }
+    if (completed) {
+      expect(coordinatorSteps).toEqual(["reminder", "challenge", "revise", "accepted"]);
+      expect(advisorRequests[0].text).toContain(opening.candidate);
+      expect(advisorRequests[0].text).toContain(opening.evidence);
+      expect(advisorRequests[1].text).toContain(objection);
+      expect(advisorRequests[1].text).toContain(revision.candidate);
+      expect(advisorRequests[1].text).toContain(revision.evidence);
+      expect(advisorRequests[1].text).toContain(revision.response);
+      expect(advisorRequests[2].text).toContain(nextObjection);
+      expect(advisorRequests[2].text).toContain(stronger.candidate);
+      expect(advisorRequests[2].text).toContain(stronger.evidence);
+      expect(advisorRequests[2].text).toContain(stronger.response);
+    } else {
+      expect(coordinatorSteps[0]).toBe("reminder");
+      if (scenario === "ignored") expect(coordinatorSteps).toContain("challenge");
+      expect(coordinatorSteps).not.toContain("accepted");
+    }
+  } finally {
+    server.stop(true);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 16000);
+
+function versionAdvice(scope: AdvisorScope): AdvicePlan {
+  return {
+    opening: { candidate: "Ten items is the documented limit.", evidence: "The first cited source gives a ten-item limit." },
+    objection: "A later release could raise the limit. Check whether the source names the relevant version.",
+    revision: scope === "project" ? {
+      candidate: "Report only the limit for the version named in the local project source.",
+      evidence: "The local source is not evidence that every release has the same limit.",
+      response: "Bound the finding to the named local version rather than extrapolating from the first release.",
+    } : {
+      candidate: "Ten items is documented for version 1; no uniform cross-version limit follows.",
+      evidence: "The version 1 citation establishes the count only for version 1.",
+      response: "Separated the version 1 result from any later release.",
+    },
+  };
+}
+
+const releaseAdvice: AdvicePlan = {
+  opening: { candidate: "The two releases are scheduled separately.", evidence: "Reviewers compared the reported dates." },
+  objection: "The dates could still overlap as local times. Check whether the reports contain time zones.",
+  revision: {
+    candidate: "The reported dates differ; the available reports do not settle overlap across time zones.",
+    evidence: "The fixture review contains dates, not time-zone offsets.",
+    response: "Restricted the claim to the compared labels and left time-zone overlap open.",
+  },
+};
+
+const scheduleAdvice: AdvicePlan = {
+  opening: { candidate: "The adjacent releases do not conflict.", evidence: "The local schedule lists Wednesday and Thursday." },
+  objection: "The two adjacent dates do not establish the launch date. Cross-check the reviewers' Tuesday observation.",
+  revision: {
+    candidate: "No date conflict is shown between the reported Tuesday launch and the adjacent releases.",
+    evidence: "The reviewer reports Tuesday; the local fixture specifies Wednesday and Thursday for the adjacent releases.",
+    response: "Distinguished the reviewer observation from the source-backed schedule for the adjacent dates.",
+  },
+};
+
+const verificationAdvice: AdvicePlan = {
+  opening: { candidate: "The review is ready for integrated verification.", evidence: "The reviewers identified the initial value to check." },
+  objection: "Reviewing the initial value is not a passing check. Compare the final file with the expected value.",
+  revision: {
+    candidate: "Run the operator check before claiming the fixture is verified.",
+    evidence: "The operator check compares the final file contents with the expected value.",
+    response: "The reviewer observation is provisional until the actual check passes.",
+  },
+};
+
+function fixtureAdvice(model: string, messages: readonly FixtureMessage[], tools: unknown[] | undefined,
+  plan: ScopePlans, step = advisorTurn(messages)) {
+  const advice = scriptedAdvice(step, tools, plan);
+  if (advice?.call) return fixtureCall(model, `advisor_${messages.length}`, "swarm_advice", advice.call);
+  if (advice?.content) return fixtureChunk(model, { role: "assistant", content: advice.content });
+}
+
+function fixtureCall(model: string, id: string, name: string, args: unknown) {
+  return fixtureChunk(model, { role: "assistant", tool_calls: [
+    { index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } },
+  ] });
+}
 
 function fixtureChunk(model: string, delta: { role: string; content?: string; tool_calls?: unknown[] }) {
   const chunk = { id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 1, model,

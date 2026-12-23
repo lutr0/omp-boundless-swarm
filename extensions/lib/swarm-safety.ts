@@ -42,7 +42,7 @@ export function installSwarmSafety(pi: ExtensionAPI): (input: unknown) => void {
   // Direct model calls expose their input before restoration. A nested call may
   // already contain arbitrary plaintext restored for its enclosing tool.
   pi.on("tool_call", (event, ctx) => {
-    if (event.toolName !== "swarm") return;
+    if (event.toolName !== "swarm" && event.toolName !== "swarm_advice") return;
     if (event.parentToolCallId !== undefined) return { block: true, reason: NESTED_BLOCK };
     if (ctx.agent.kind === "main" && containsSensitiveText(event.input)) {
       return { block: true, reason: SECRET_BLOCK };

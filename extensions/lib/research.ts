@@ -56,9 +56,12 @@ function readSource(input: Source, scope: Scope): Source {
   return { id: input.id, anchor, excerpt: screenedText(input.excerpt, "source excerpt") };
 }
 
-function mission(index: number, skeptic: boolean, followup: boolean): string {
+function mission(index: number, skeptic: boolean, followup: boolean, profile?: string): string {
   const role = index === 0 ? "Synthesize the strongest solution from your evidence."
-    : skeptic ? "Independently identify the strongest falsifier; do not assume a provisional answer."
+    : skeptic || profile === "critic" ? "Independently identify the strongest falsifier; do not assume a provisional answer."
+    : profile === "dreamer" ? "Propose a competing hypothesis. Cite the observation that motivates it; never cite speculation as a source."
+    : profile === "tester" ? "Design a discriminating test against the baseline and challenge any proposal you receive."
+    : profile === "analyst" ? "Synthesize the strongest solution from your evidence."
     : "Compare normalized facts, matching units, baselines and conditions.";
   return `${role}${followup ? " Adversarially test the supplied challenge." : ""} Cite evidence IDs; distinguish unknowns; say what would reverse your view and name the next check.`;
 }
@@ -71,7 +74,7 @@ export class Investigation {
     project: { questions: new Set(), references: [] },
   };
 
-  prepare(plan: Plan, research: Research) {
+  prepare(plan: Plan, research: Research, profiles?: readonly { role: string }[], tracks = false) {
     validatePlan(plan);
     const scope = research?.scope;
     if (scope !== "public" && scope !== "project") throw new Error("Select one research scope: public or project.");
@@ -141,7 +144,9 @@ export class Investigation {
         anchors.set(id, source.anchor);
       }
       const skeptic = index === plan.members.length - 1;
-      const focus = skeptic && !followup
+      // Explicit last-member instructions can disclose the proposed answer.
+      // Tracks carry the neutral team question, not a custom critic brief.
+      const focus = skeptic && !followup && !tracks
         ? "Identify the strongest falsifier for the research question."
         : screenedText(member.focus, "member focus");
       const packet = JSON.stringify({ scope, challenge, sources });
@@ -150,7 +155,7 @@ export class Investigation {
         ...(member.handoff === undefined ? {} : { handoff: member.handoff }),
         ...(member.model === undefined ? {} : { model: member.model }),
         focus,
-        researchRole: mission(index, skeptic, followup),
+        researchRole: mission(index, skeptic, followup, profiles?.[index]?.role),
         packet,
       };
     });

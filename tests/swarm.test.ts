@@ -98,6 +98,8 @@ test("native swarm activation enforces operator options, checks both providers, 
     expect((await run(["/swarm-roles"])).out).toContain("red-team");
     expect((await run(["/swarm --roles=analyst,red-team Compare two collection types."])).err).toContain("Authenticated Boundless model unavailable: boundless/deepseek-v4.1-flash-1214-abliterated");
     expect((await run(["/swarm --roles=missing,critic Compare two collection types."])).err).toContain("Unknown discussion role");
+    await writeFile(roles, "advisor: {model: abliterated}");
+    expect((await run(["/swarm --goal Compare two collection types."])).err).toContain("Authenticated Boundless model unavailable");
     await writeFile(roles, "critic: {model: abliterated}");
     expect((await run(["/swarm --goal Compare two collection types."])).err).toContain("Authenticated Boundless model unavailable");
     await writeFile(roles, 'analyst: {model: "@nonexistent-role"}');

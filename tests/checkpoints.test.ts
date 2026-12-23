@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 const cases = {
   branch: "only explicit resume reads the newest checkpoint on the current branch",
   rejectedGoal: "a rejected goal leaves the last saved feed selected",
+  earlyGoal: "native goal completion is refused before the requested swarm work settles",
   boards: "board picker offers live and saved swarms without replacing the current turn",
   continuation: "command tools remain available during native continuation and close on final end",
   steering: "reusing a displayed run header in a steered user prompt cannot inherit the original grant",
@@ -116,6 +117,7 @@ function host(install, branch = [], siblings = [], continuing = false) {
     registerCommand(name, command) { commands.set(name, command); },
     registerTool(tool) { tools.set(tool.name, tool); },
     getActiveTools: () => [...tools.keys()],
+    getAllTools: () => ["task", "write", "edit"].map(name => ({ name, sourceInfo: { source: "builtin" } })),
     appendEntry(customType, data) { branch.push(JSON.parse(JSON.stringify({ type: "custom", customType, data }))); },
     sendMessage(message, options) { asides.push({ message, options }); },
     async sendUserMessage(content, options) {
@@ -264,6 +266,26 @@ const scenarios = {
     assert.ok(session.prompts.at(-1).endsWith("board layout has incorrect spacing"));
     await session.end();
   },
+  async earlyGoal() {
+    const session = host(swarm, [], [], true);
+    const state = { plan: { status: "inactive" }, loop: { status: "inactive" }, goal: { status: "inactive" } };
+    session.ctx.sessionModes = {
+      getState: () => state,
+      async set({ objective }) {
+        state.goal = { objective, status: "active" };
+        return { ok: true, changed: true, state };
+      },
+    };
+    await session.start();
+    const goal = op => session.dispatch("tool_call", { toolName: "goal", input: { op } });
+    assert.equal(await goal("complete"), undefined);
+    await session.command("--goal --agents=8 compare counts");
+    assert.equal(await goal("get"), undefined);
+    const denied = await goal("complete");
+    assert.equal(denied?.block, true);
+    assert.match(denied.reason, /8 reviewers never ran/);
+    await session.end();
+  },
   async rejectedGoal() {
     const branch = [];
     const session = host(swarm, branch);
@@ -327,12 +349,20 @@ const scenarios = {
     assert.equal(review?.continue, true);
     await session.dispatch("agent_end", { willContinue: true });
     await session.dispatch("before_agent_start", { reason: "prompt", prompt: review.additionalContext });
+    // The stand-in coordinator never submits advice. Both uncovered scopes
+    // must be requested, then the run must close without a spurious pass.
+    for (const scope of ["project", "public"]) {
+      const gate = await session.dispatch("session_stop", stop);
+      assert.equal(gate?.continue, true);
+      assert.ok(gate.additionalContext.startsWith("Swarm advisor required: " + scope + "."));
+    }
     assert.equal(await session.dispatch("session_stop", stop), undefined);
     await session.end();
 
     const close = (await run.events()).at(-1);
     assert.equal(close.kind, "close");
-    assert.equal(close.state, "complete");
+    assert.equal(close.state, "failed");
+    assert.match(close.text, /advisor review outstanding/);
     assert.match(close.text, /3 native batches settled/);
     assert.ok(!run.isLive());
     assert.deepEqual(run.cancelled, []);

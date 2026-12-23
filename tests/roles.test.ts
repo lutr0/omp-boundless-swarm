@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { gateway, modelIds } from "../extensions/lib/boundless-models";
-import { describeRoles, discussionRoles, initializeRoles, loadRoles, nativeModel } from "../extensions/lib/roles";
+import { advisorProfile, describeRoles, discussionRoles, initializeRoles, loadRoles, nativeModel } from "../extensions/lib/roles";
 
 let original: string | undefined;
 let dir: string;
@@ -34,6 +34,17 @@ const ctx = { models: {
   })[alias],
 } } as unknown as ExtensionContext;
 
+test("the separate coordinator advisor honors pins without changing the reviewer roster", () => {
+  expect(advisorProfile(ctx, loadRoles()).model).toBe("kimi");
+  const minimal = { models: { ...ctx.models, list: () => [{ ...model, id: modelIds.deepseek }] } } as unknown as ExtensionContext;
+  expect(advisorProfile(minimal, loadRoles()).model).toBe("deepseek");
+  writeFileSync(file, 'advisor: {model: "@reader", instructions: "Check sample selection."}');
+  expect(advisorProfile(ctx, loadRoles())).toEqual({ model: "kimi", instructions: "Check sample selection." });
+  expect(discussionRoles(ctx, loadRoles(), 2, false).map(profile => profile.role)).toEqual(["analyst", "critic"]);
+  writeFileSync(file, 'advisor: {model: "@foreign"}');
+  expect(() => advisorProfile(ctx, loadRoles())).toThrow("Boundless");
+});
+
 test("automatic rosters inherit overrides and custom roles cannot replace native jobs", () => {
   writeFileSync(file, 'critic: {model: "@reader"}\nextractor: {instructions: Distinguish sample and population.}\nswarm-builder: {model: kimi}');
   const roles = loadRoles();
@@ -62,7 +73,11 @@ test("large rosters assign first, middle and last roles without losing positiona
   writeFileSync(file, 'critic: {model: "@reader"}\nlatency: {instructions: Check tail latency.}');
   const roles = loadRoles();
   const automatic = discussionRoles(ctx, roles, 64, true);
-  expect(automatic.map(profile => profile.role)).toEqual(["analyst", ...Array(62).fill("extractor"), "critic"]);
+  expect(automatic[0].role).toBe("analyst");
+  expect(automatic.at(-1)?.role).toBe("critic");
+  const checks = automatic.slice(1, -1).map(profile => profile.role);
+  expect(new Set(checks)).toEqual(new Set(["extractor", "dreamer", "tester"]));
+  expect(checks.filter(role => role === "dreamer").length).toBeGreaterThan(1);
   expect(automatic[63].model).toBe("kimi");
 
   const roster = ["critic", ...Array(62).fill("reviewer"), "latency"];

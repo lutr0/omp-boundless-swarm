@@ -43,6 +43,10 @@ test("the swarm hook denies observable placeholders and nested calls without blo
     block: true, reason: "Swarm blocked: invoke the swarm tool directly, not through another tool.",
   });
   expect(hook({ ...nested, toolName: "local_tool" }, ctx)).toBeUndefined();
+  expect(hook({ ...nested, toolName: "swarm_advice" }, ctx)).toMatchObject({ block: true });
+  expect(hook({ type: "tool_call", toolCallId: "advisor", toolName: "swarm_advice", input: {
+    scope: "review", candidate: "Keep the baseline.", evidence: "Sample average.", response: "Check $$SEC1$$",
+  } }, ctx)).toEqual({ block: true, reason: blocked });
 });
 
 test("incoming swarm plans block Markdown-wrapped tokens and Basic auth headers", () => {

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { installBuilders } from "../extensions/lib/builders";
+import { type AdvicePlan, advisorTurn, scriptedAdvice } from "./advisor-fixture";
 
 const settings = new Map<string, unknown>();
 // Bare Bun does not provide the OMP runtime shim. The opt-in native test below does.
@@ -282,8 +283,18 @@ test("builder reads and searches validate every explicit target before execution
   }
 });
 
+const builderAdvice: AdvicePlan = {
+  opening: { candidate: "The builder changes are ready for review.", evidence: "The isolated task reports its patch result." },
+  objection: "An isolated success does not prove the patch was applied. Distinguish the parent state from the worker result.",
+  revision: {
+    candidate: "Treat parent verification and isolated builder checks as separate evidence.",
+    evidence: "The scheduling response reports patch application separately from the worker result.",
+    response: "Use the explicit application receipt to evaluate the parent state; do not infer it from a worker completion.",
+  },
+};
+
 // Run explicitly with SWARM_NATIVE_SMOKE=1 bun test tests/builders.test.ts (Linux, OMP, ovnfs, and bwrap).
-// The fixture transport has no network; editing, testing, diff and apply all go through native OMP.
+// Model transports stay local; editing, testing, diff and apply all go through native OMP.
 const nativeTest = process.env.SWARM_NATIVE_SMOKE === "1" ? test : test.skip;
 nativeTest("native swarm task confines edits and checks to ovnfs, then applies the patch to the parent", async () => {
   if (process.platform !== "linux") throw new Error("The native builder smoke requires Linux and bubblewrap.");
@@ -298,6 +309,23 @@ nativeTest("native swarm task confines edits and checks to ovnfs, then applies t
     XDG_STATE_HOME: join(tmp, "state"), XDG_CACHE_HOME: join(tmp, "cache"), XDG_CONFIG_HOME: join(tmp, "config"),
     OVNFS_STATE: daemon.state, OVNFS_MOUNT: daemon.mount, GIT_CONFIG_NOSYSTEM: "1",
   };
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const { model, messages, tools } = await request.json();
+      const step = advisorTurn(messages);
+      if (model !== deepseek.id || step?.kind !== "request" || !step.text.includes("Scope: project")) {
+        throw new Error("Unexpected canonical inference request in the builder fixture");
+      }
+      const advice = scriptedAdvice(step, tools, builderAdvice);
+      if (!advice?.content) throw new Error("Missing synthetic advisor response");
+      const chunk = {
+        id: "chatcmpl-builder-advisor", object: "chat.completion.chunk", created: 1, model,
+        choices: [{ index: 0, delta: { role: "assistant", content: advice.content }, finish_reason: "stop" }],
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
   try {
     const repo = join(tmp, "repo");
     const agents = join(repo, ".omp", "agents");
@@ -318,7 +346,7 @@ nativeTest("native swarm task confines edits and checks to ovnfs, then applies t
     const config = join(tmp, "settings.yml");
     const extension = join(tmp, "fixture.ts");
     await writeFile(config, "task:\n  isolation:\n    enabled: true\nisolation:\n  backend: auto\n");
-    await writeFile(extension, fixtureExtension);
+    await writeFile(extension, fixtureExtension(`${server.url}v1/chat/completions`));
     for (const [scenario, marker, expected] of [
       ["read-only", "READ_ONLY_REFUSED", "before\n"], ["omitted", "ISOLATION_REFUSED", "before\n"],
       ["bad-check", "FAILED_TEST_NOT_APPLIED", "before\n"], ["valid", "PATCH_AND_TEST_APPLIED", "after\n"],
@@ -352,22 +380,29 @@ nativeTest("native swarm task confines edits and checks to ovnfs, then applies t
       if (scenario === "valid") {
         const dir = join(environment.PI_CODING_AGENT_DIR, "swarm");
         const feeds = (await readdir(dir)).filter(file => file.endsWith(".swarm"));
-        const outcomes = (await Promise.all(feeds.map(file => readFile(join(dir, file), "utf8"))))
-          .flatMap(text => text.trim().split("\n").map(line => JSON.parse(line)))
-          .filter(event => event.role === "swarm-builder" && event.state === "complete");
-        expect(outcomes.map(event => event.text)).toEqual(["Task completed · batch patch applied; verify combined changes"]);
+        const runs = (await Promise.all(feeds.map(file => readFile(join(dir, file), "utf8"))))
+          .map(text => text.trim().split("\n").map(line => JSON.parse(line)));
+        const successful = runs.filter(events => events.some(event =>
+          event.role === "swarm-builder" && event.state === "complete"));
+        expect(successful.flatMap(events => events.filter(event => event.role === "swarm-builder" && event.state === "complete"))
+          .map(event => event.text)).toEqual(["Task completed · batch patch applied; verify combined changes"]);
+        expect(successful.flatMap(events => events.filter(event => event.kind === "close"))
+          .map(event => event.state)).toEqual(["complete"]);
       }
     }
   } finally {
+    server.stop(true);
     await rm(tmp, { force: true, recursive: true });
   }
 }, 45_000);
 
-const fixtureExtension = `
+const fixtureExtension = (endpoint: string) => `
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+import { advisorTurn, scriptedAdvice } from ${JSON.stringify(join(import.meta.dir, "advisor-fixture.ts"))};
 const id = ${JSON.stringify(deepseek.id)};
+const advicePlan = ${JSON.stringify(builderAdvice)};
 const parent = join(import.meta.dir, "repo");
 const specimen = join(parent, "specimen.txt");
 const relativeTicket = "Update only specimen.txt in this disposable fixture.";
@@ -381,6 +416,12 @@ const edit = (path, replacement, phase) => call("edit", { input: "@@:open " + pa
 const shellQuote = value => "'" + value.replaceAll("'", "'\\\\''") + "'";
 export default function (pi) {
   const scenario = process.env.SWARM_FIXTURE_CASE;
+  const native = globalThis.fetch;
+  globalThis.fetch = Object.assign((url, init) => {
+    const target = String(url?.url ?? url);
+    if (target === ${JSON.stringify(`${deepseek.baseUrl}/chat/completions`)}) return native(${JSON.stringify(endpoint)}, init);
+    throw new Error("Unexpected external builder fixture request");
+  }, native);
   pi.registerProvider("boundless", {
     baseUrl: ${JSON.stringify(deepseek.baseUrl)}, api: "openai-completions", apiKey: "fixture-key",
     models: [{ id, name: "Builder fixture", reasoning: true, input: ["text"], cost: usage.cost, contextWindow: 32768, maxTokens: 1024 }],
@@ -391,11 +432,19 @@ export default function (pi) {
         const payload = { model: model.id, messages: context.messages, tools: context.tools?.map(tool => ({ type: "function", function: { name: tool.name } })) };
         const guarded = (await options.onPayload?.(payload, model)) ?? payload;
         if (!guarded.messages) throw new Error("Transport refused fixture payload");
-        const last = context.messages.findLast(entry => entry.role === "toolResult");
+        const last = context.messages.findLast(entry => entry.role === "toolResult" && entry.toolName !== "swarm_advice");
         const worker = guarded.tools?.some(tool => tool.function?.name === "edit") &&
           !guarded.tools.some(tool => tool.function?.name === "task");
+        const adviceStep = advisorTurn(guarded.messages);
+        if (adviceStep?.kind === "request" && !adviceStep.text.includes("Scope: project")) {
+          throw new Error("Expected a project advisor for the builder batch");
+        }
+        const advice = scriptedAdvice(adviceStep, guarded.tools, advicePlan);
         let next;
-        if (scenario === "cycle") {
+        if (advice && !(adviceStep?.kind === "result" && adviceStep.verdict === "accepted")) {
+          next = advice.call ? call("swarm_advice", advice.call, "advice-" + guarded.messages.length)
+            : { type: "text", text: advice.content };
+        } else if (scenario === "cycle") {
           if (last?.isError) throw new Error("Cycle failed: " + JSON.stringify(last.content));
           if (worker) {
             const version = JSON.stringify(guarded.messages).includes("Select version B") ? "B" : "A";

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Investigation, type Research } from "../extensions/lib/research";
 import type { Plan } from "../extensions/lib/swarm-engine";
+import { expandTracks } from "../extensions/lib/tracks";
 
 const question = "Which proposal explains the controlled comparison?";
 const challenge = "Would the finding persist with a different control group?";
@@ -22,6 +23,25 @@ function pair(analyst: string[], skeptic: string[]): Plan {
     ],
   };
 }
+
+test("reordered evidence cannot mint a duplicate team; one-round tracks never promise peer turns", () => {
+  const track = { focus: "Test NEXT input ?", sourceIds: ["S1", "S2"] };
+  expect(() => expandTracks([track, { focus: " Test  next input ", sourceIds: ["S2", "S1"] }])).toThrow(/Duplicate/);
+  const members = expandTracks([track, { ...track, sourceIds: ["S3"] }], 1);
+  expect(members.every(member => member.handoff === undefined)).toBe(true);
+  expect(new Set(members.map(member => member.name)).size).toBe(8);
+  expect(() => expandTracks([{ focus: "  " }])).toThrow(/independent question/);
+});
+
+test("the first research mission still synthesizes with a critic pin, and the final track retains its question", () => {
+  const pinned = new Investigation().prepare(pair(["S1"], ["S2"]), wave([s1, s2]), [{ role: "critic" }, { role: "analyst" }]);
+  expect(pinned.plan.members[0].researchRole).toMatch(/strongest solution/i);
+  expect(pinned.plan.members[1].researchRole).toMatch(/strongest falsifier/i);
+  const members = expandTracks([{ focus: "Measure variance", sourceIds: ["S1"] }, { focus: "Compare baselines", sourceIds: ["S1"] }]);
+  const result = new Investigation().prepare({ goal: question, members }, wave([s1]), members.map(m => ({ role: m.role! })), true);
+  expect(result.plan.members.at(-1)?.focus).toBe("Compare baselines");
+  expect(result.plan.members.at(-1)?.researchRole).toMatch(/strongest falsifier/i);
+});
 
 test("a blind wave gives each role only its own sources, preserving useful focuses and returning an index", () => {
   const input = pair(["S1"], ["S2"]);

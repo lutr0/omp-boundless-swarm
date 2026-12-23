@@ -7,7 +7,9 @@ import { assertPrivateDirectory } from "./swarm-feed";
 import { sensitiveText } from "./swarm-safety";
 
 const defaults = {
+  advisor: "Adversarially audit the coordinator's decision. Look for a counterexample that changes the outcome, an unsupported leap or a stronger alternative. Require a discriminating observation, not a vote.",
   analyst: "Develop the strongest solution supported by the evidence. State its assumptions.",
+  dreamer: "Invent a non-obvious rival to the obvious approach. Invert one assumption or transfer a mechanism from another field. Label it hypothesis, not evidence. Predict a measurable difference from the baseline and the cheapest experiment that could kill it. Abandon or revise it if contradicted.",
   reviewer: "Check the proposed approach against the acceptance criteria and edge cases.",
   tester: "Design the smallest discriminating test. Specify the input, expected observation and what would falsify the claim. Do not claim to have executed it.",
   extractor: "Compare the evidence on matching units, baselines and conditions. Flag missing facts.",
@@ -114,12 +116,19 @@ export function nativeModel(ctx: ExtensionContext, role: Native): string | undef
 
 export function discussionRoles(ctx: ExtensionContext, roles: Roles, count: number, research: boolean, roster?: readonly (string | undefined)[]) {
   if (roster && roster.length !== count) throw new Error(`The operator selected ${roster.length} roles. Supply exactly that many members in order.`);
+  const middle = research ? ["extractor", "dreamer", "tester"] : ["reviewer", "tester", "dreamer"];
   return Array.from({ length: count }, (_, i) => {
-    const role = roster?.[i] ?? (i === 0 ? "analyst" : i === count - 1 ? "critic" : research ? "extractor" : "reviewer");
+    const role = roster?.[i] ?? (i === 0 ? "analyst" : i === count - 1 ? "critic" : middle[(i - 1) % middle.length]);
     const profile = roles.get(role);
     if (!profile?.instructions) throw new Error(`Unknown discussion role: ${role}. Use /swarm-roles to list available roles.`);
     return { role, instructions: profile.instructions, model: profile.model && resolvePin(ctx, profile.model) };
   });
+}
+
+export function advisorProfile(ctx: ExtensionContext, roles: Roles) {
+  const [profile] = discussionRoles(ctx, roles, 1, false, ["advisor"]);
+  const model = profile.model ?? (ctx.models.list().some(candidate => canonical(candidate, modelIds.kimi)) ? "kimi" : "deepseek");
+  return { model, instructions: profile.instructions };
 }
 
 export function describeRoles(ctx: ExtensionContext): string {
@@ -132,7 +141,8 @@ export function describeRoles(ctx: ExtensionContext): string {
     if (isNative(name)) nativePin(ctx, name, alias);
     return spec === alias ? spec : `${spec} → ${alias}`;
   };
-  for (const name of roles.keys()) if (!isNative(name)) lines.push(`  ${name} · ${model(name, "automatic")}`);
+  for (const name of roles.keys()) if (!isNative(name) && name !== "advisor") lines.push(`  ${name} · ${model(name, "automatic")}`);
+  lines.push(`Coordinator · advisor · ${model("advisor", "kimi → deepseek")} · challenge, rebuttal and reassessment`);
   lines.push("Native OMP agents · edit agents/<name>.md");
   for (const name of native) lines.push(`  ${name} · ${model(name, "deepseek → kimi → qwen")}`);
   return lines.join("\n");

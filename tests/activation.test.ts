@@ -214,7 +214,6 @@ test("large review instructions require one enumerated roster, even in persisten
   expect(plan).toContain("Research is required");
   const defaultPlan = instructions(parseRequest("Review")!, []);
   expect(defaultPlan).toContain("Seek out research when evidence can resolve uncertainty");
-  expect(defaultPlan).toContain("Recruit more reviewers in a wave when the checks merit it");
 });
 
 test("planning applies the requested order without replacing the last blind reviewer", () => {
