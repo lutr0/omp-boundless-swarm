@@ -33,6 +33,12 @@ Suppose the queue retries for 48 hours but the payment gateway forgets a key aft
 
 The coordinator can bring a reviewer back with `continueFrom: 1` for a follow-up to wave 1. Use its latest completed wave, the same name, role, scope and private packet, and reassign all prior research source IDs. A new wave gets a separate inbox; reusing a name alone starts fresh. Steering clears saved reviewer conversations. These conversations last for the active run, not across restarts. `--resume` restores a comparison, not private transcripts.
 
+**How deep does a review go?** By default, each reviewer checks the evidence privately before posting. A new check and a new result can extend that investigation without a preset pass count. Repeating a check or result ends the private loop. Only the final post is routed; private checks can appear in Agent Hub. The coordinator handles questions needing new sources or tools.
+
+Reviewers and the advisor request maximum reasoning on capable models. Each uncapped reviewer turn can make multiple model calls. An explicit round cap skips the extra private passes, as does native Ratchet. `--minutes=N`, `--waves=N`, cancellation and native Goal budgets still apply.
+
+If a reviewer sends an assigned opening only to the parent, the finding stays with the parent and the review is marked partial. In research, Swarm flags replies that omit source IDs or mention IDs outside the author’s assigned evidence. These are prompts to check the original sources, not judgments about whether the claim is true.
+
 | What you already have in OMP | What Swarm adds |
 | --- | --- |
 | `orchestrate` splits work across native tasks and verifies the combined result. | Each review question can get two independent pairs: analyst and critic, dreamer and tester. The board distinguishes an assigned handoff from delivery and an actual reply. |

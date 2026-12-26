@@ -9,6 +9,131 @@ const pair: Plan = {
   members: [{ name: "Ada", focus: "Assess the evidence." }, { name: "Bo", focus: "Challenge the finding." }],
 };
 
+test("private checks can run for many passes without inflating peer coverage or routing drafts", async () => {
+  let checks = 0;
+  const routed: Post[] = [];
+  const events: Event[] = [];
+  const peer: string[] = [];
+  const summary = await runSwarm(pair, {
+    deepReview: true,
+    async open({ name }) {
+      return {
+        async ask(prompt) {
+          if (name === "Bo") peer.push(prompt);
+          if (prompt.startsWith("Now publish")) {
+            if (name === "Ada") return "The retry outlives the receipt.";
+            return peer.length > 2 ? "@parent: The missing boundary is equality." : "@parent: No overlap before expiry.";
+          }
+          if (name === "Bo") return "No further checks.";
+          if (++checks === 17) return "The boundary is 24 hours.";
+          return `@Bo PRIVATE_NOTE ${checks}\n[[NEXT_CHECK]] What happens at hour ${checks}?`;
+        },
+        finish() {},
+      };
+    },
+    async route(post) { routed.push(post); return { recipients: ["Bo"] }; },
+    emit: e => events.push(e),
+    state: e => events.push(e),
+  }, new AbortController().signal);
+  expect(checks).toBe(17);
+  expect(routed.map(p => p.text)).toEqual(["The retry outlives the receipt."]);
+  expect(peer.join(" ")).toContain("The retry outlives the receipt.");
+  expect(JSON.stringify([peer, events, summary])).not.toContain("PRIVATE_NOTE");
+  expect(summary).toContain("2/2 opening posts · 1 reviewers posted after peer input");
+  expect(summary).toContain("The missing boundary is equality.");
+});
+
+test.each([
+  ["revisited question", "Different result.\n[[NEXT_CHECK]]  Check expiry? "],
+  ["repeated result", "Receipt expired.\n[[NEXT_CHECK]] Try a new hour."],
+  ["no result", "[[NEXT_CHECK]] Try a new hour."],
+])("private investigation settles on %s", async (_name, second) => {
+  const counts: number[] = [];
+  const summary = await runSwarm(pair, {
+    deepReview: true,
+    async open() {
+      let n = 0;
+      return {
+        async ask(prompt) {
+          if (prompt.startsWith("Now publish")) return "@parent: The receipt is no longer valid.";
+          if (++n === 1) return "Receipt expired.\n[[NEXT_CHECK]] Check expiry?";
+          if (n === 2) return second;
+          throw new Error("Reopened a settled investigation");
+        },
+        finish() { counts.push(n); },
+      };
+    },
+    async route() { throw new Error("Private check leaked"); },
+    emit() {},
+  }, new AbortController().signal);
+  expect(counts).toEqual([2, 2]);
+  expect(summary).toContain("The receipt is no longer valid.");
+  expect(summary).not.toContain("Degraded");
+});
+
+test("distinct technical literals survive deduplication and ordinary next steps remain publishable", async () => {
+  const summary = await runSwarm(pair, {
+    deepReview: true,
+    async open() {
+      const endpoints = ["/Users", "/users", "/users?a=one two", "/users?a=one  two"];
+      let index = 0;
+      return {
+        async ask(prompt) {
+          if (prompt.startsWith("Now publish")) {
+            return `@parent: Checked ${index} paths.\nNext check: Inspect the server's normalization rules.`;
+          }
+          if (index === endpoints.length) return "The last two paths have different whitespace.";
+          const path = endpoints[index++];
+          return `Candidate ${path}\n[[NEXT_CHECK]] Compare ${path}`;
+        },
+        finish() {},
+      };
+    },
+    async route() { return { recipients: [] }; },
+    emit() {},
+  }, new AbortController().signal);
+  expect(summary).toContain("Checked 4 paths.");
+  expect(summary).toContain("Next check: Inspect");
+});
+
+test("a stopped reviewer cannot queue another private check or post a partial result", async () => {
+  const stop = new AbortController();
+  let calls = 0;
+  const summary = await runSwarm(pair, {
+    deepReview: true,
+    async open({ name }) {
+      return {
+        signal: name === "Ada" ? stop.signal : undefined,
+        async ask() {
+          if (name === "Bo") return "@parent: Confirmed independently.";
+          if (++calls === 2) stop.abort();
+          return `Unpublished ${calls}\n[[NEXT_CHECK]] Boundary ${calls}?`;
+        },
+        finish() {},
+      };
+    },
+    async route() { return { recipients: [] }; },
+    emit() {},
+  }, new AbortController().signal);
+  expect(calls).toBe(2);
+  expect(summary).toContain("1/2 opening posts");
+  expect(summary).not.toContain("Unpublished");
+});
+
+test("an explicit round limit skips extra private calls even when full-depth review is enabled", async () => {
+  let calls = 0;
+  const summary = await runSwarm({ ...pair, rounds: 1 }, {
+    deepReview: true,
+    async open() {
+      return { async ask() { calls++; return "One bounded finding."; }, finish() {} };
+    },
+    async route() { throw new Error("Unexpected delivery"); },
+    emit() {},
+  }, new AbortController().signal);
+  expect(calls).toBe(2);
+  expect(summary).toContain("2/2 opening posts");
+});
+
 test("later turns send only new deliveries without repeating private packets or earlier posts", async () => {
   const members: Member[] = [
     { name: "Alice", focus: "ALICE_MISSION", packet: "ALICE_PACKET", model: "deepseek", sourceIds: ["INTERNAL_SOURCE_ID"] },
@@ -155,6 +280,21 @@ test("a challenge follows the precise receipt, not later readers of identical te
   expect(events.at(-1)?.state).toBe("complete");
 });
 
+test("a retraction after a challenge survives later unrelated exchanges exactly once", async () => {
+  const replies: Record<string, string[]> = {
+    Ada: ["@Bo All trials passed.", "@Bo I retract that; trial 7 failed.", "@parent: The next run is pending."],
+    Bo: ["@parent: Reviewing.", "@challenge:Ada#1 Trial 7 timed out.", "@Ada When is the next run?"],
+  };
+  const summary = await runSwarm(pair, {
+    async open({ name }) { return { async ask() { return replies[name].shift()!; }, finish() {} }; },
+    async route() { throw new Error("Unexpected public route"); },
+    emit() {},
+  }, new AbortController().signal);
+  expect(summary).toContain("Trial 7 timed out.");
+  expect(summary.match(/I retract that; trial 7 failed\./g)).toHaveLength(1);
+  expect(summary).toContain("The next run is pending.");
+});
+
 test("nested challenges keep fresh evidence but a changed address cannot sustain a loop", async () => {
   const posts: Record<string, string[]> = {
     Ada: ["@Bo Paid", "@challenge:Bo#2 Response was lost.", "@challenge:Bo#4 Response was lost."],
@@ -245,6 +385,25 @@ test("a ring of first-round handoffs gives each independent reviewer exactly one
   for (const { name } of members) expect(summary).toContain(`${name} assessed peer evidence`);
 });
 
+test.each([2, 4])("paired openings survive brief parent replies at settlement (round limit %s)", async rounds => {
+  const members = [{ ...pair.members[0], handoff: "Bo" }, { ...pair.members[1], handoff: "Ada" }];
+  const summary = await runSwarm({ goal: pair.goal, members, rounds }, {
+    async open({ name }) {
+      let opening = true;
+      return { async ask() {
+        if (!opening) return "@parent: No exception found.";
+        opening = false;
+        return name === "Ada" ? "The threshold is inclusive." : "The observed value equals the threshold.";
+      }, finish() {} };
+    },
+    async route() { throw new Error("Unexpected public route"); },
+    emit() {},
+  }, new AbortController().signal);
+  expect(summary).toContain("The threshold is inclusive.");
+  expect(summary).toContain("The observed value equals the threshold.");
+  expect(summary).toContain("No exception found.");
+});
+
 test("a failed second turn names the unanswered assignment, not the recipient's own finding", async () => {
   const members = [{ ...pair.members[0], handoff: "Bo" }, { ...pair.members[1], handoff: "Ada" }];
   const summary = await runSwarm({ goal: pair.goal, members, rounds: 2 }, {
@@ -325,8 +484,10 @@ test("first-round handoffs do not reroute wrong addresses or stopped targets and
   expect(ada[1]).toContain("with one active peer: Bo, Cy, Dee, Eli.");
   for (const name of ["Bo", "Cy", "Dee", "Eli", "Stopped"]) expect(prompts.get(name)).toHaveLength(1);
   expect(summary).toContain("did not name its assigned first-round peer");
-  expect(summary).toContain("needs a valid, active peer and a message");
-  expect(events.at(-1)).toMatchObject({ kind: "done", state: "failed", text: "Partial: 4 degraded conditions." });
+  expect(summary).toContain("Parent-only evidence.");
+  expect(summary).toContain("Bo (round 1): Parent-only opening; assigned handoff to Cy was not sent.");
+  expect(summary).toContain("Peer Stopped is no longer active");
+  expect(events.at(-1)).toMatchObject({ kind: "done", state: "failed", text: "Partial: 5 degraded conditions." });
 });
 
 test("64 reviewers open independently and only directed recipients wake again", async () => {
@@ -416,7 +577,7 @@ test("failed or invalid routing never delivers, and worker lifecycle failures re
   ]);
   const failures = events.filter(event => event.kind === "route");
   expect(failures.map(({ from, round, via, recipients, text }) => [from, round, via, recipients, text])).toEqual([
-    ["BadDirect", 1, "direct", [], "Directed post needs a valid, active peer and a message; nothing delivered."],
+    ["BadDirect", 1, "direct", [], "Peer Missing is no longer active; nothing delivered."],
     ["WithError", 1, "router", [], "Public routing failed; nothing delivered."],
     ["BadRoute", 1, "router", [], "Public router returned invalid recipients; nothing delivered."],
     ["ThrowRoute", 1, "router", [], "Public routing failed; nothing delivered."],
@@ -1071,7 +1232,7 @@ test("a Hub stop during a worker turn does not await or publish that worker's re
   )).toEqual([["Ada", "direct", "Ada conclusion"]]);
   expect(events.filter(event => event.kind === "route").map(({ from, via, recipients, text }) =>
     [from, via, recipients, text],
-  )).toEqual([["Ada", "direct", [], "Directed post needs a valid, active peer and a message; nothing delivered."]]);
+  )).toEqual([["Ada", "direct", [], "Peer Bo is no longer active; nothing delivered."]]);
   expect(summary).not.toContain("**Bo");
   expect(finishes).toEqual([["Bo", true], ["Ada", false]]);
 });

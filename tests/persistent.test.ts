@@ -177,7 +177,7 @@ test.each(["absent", "unsaved", "recovered", "inconclusive", "blocked", "setup r
     const recovered = scenario === "recovered" || scenario === "setup retry";
     expect(close.state, JSON.stringify({ out, err, close })).toBe(recovered ? "complete" : "failed");
     if (scenario === "setup retry") {
-      expect(events.some(e => e.kind === "error" && e.text.includes("model unavailable"))).toBe(true);
+      expect(events.find(e => e.kind === "error")?.text).toMatch(/model unavailable.*Wave 1 did not start.*no wave or source IDs were consumed/);
       expect(events.filter(e => e.kind === "start").map(e => e.wave)).toEqual([1]);
     }
     expect(workers).toBe(scenario === "absent" ? 0 : 2);
@@ -590,7 +590,9 @@ test("compact research dispatch fans out 13 questions into 52 reviewers with loc
   }
 }, 16000);
 
-test("a missed peer delivery keeps usable findings but cannot close a native run as complete", async () => {
+test.each(["unknown peer", "parent-only handoff"])("a missed peer delivery keeps usable findings but cannot close a native run as complete: %s", async scenario => {
+  const parentOnly = scenario === "parent-only handoff";
+  const opening = parentOnly ? "@parent: Check the embargo privately." : "@Unknown: Please challenge.";
   const dir = await mkdtemp(join(tmpdir(), "swarm-partial-"));
   let turns = 0;
   let reply = "";
@@ -601,12 +603,15 @@ test("a missed peer delivery keeps usable findings but cannot close a native run
       const advice = fixtureAdvice(model, messages, tools, releaseAdvice);
       if (advice) return advice;
       if (model !== "parent") return fixtureChunk(model, { role: "assistant",
-        content: JSON.stringify(messages).includes("You are Dates,") ? "@Unknown: Please challenge." : "Verified the date." });
+        content: JSON.stringify(messages).includes("You are Dates,") ? opening : "Verified the date." });
       if (!tools || !messages.some((m: { role: string }) => m.role === "user")) {
         return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
       }
       if (++turns === 1) {
-        const members = [{ name: "Dates", focus: "Compare release dates" }, { name: "Critic", focus: "Check exceptions" }];
+        const members = [
+          { name: "Dates", focus: "Compare release dates", ...(parentOnly && { handoff: "Critic" }) },
+          { name: "Critic", focus: "Check exceptions" },
+        ];
         return fixtureChunk(model, { role: "assistant", tool_calls: [{
           index: 0, id: "partial", type: "function",
           function: { name: "swarm", arguments: JSON.stringify({ goal: "Compare release dates", members }) },
@@ -620,12 +625,20 @@ test("a missed peer delivery keeps usable findings but cannot close a native run
     const [exit, out, err] = await runFixture(dir, server.url, "/swarm Compare release dates", { direct: true });
     expect(exit, out + err).toBe(0);
     expect(reply).toContain("Verified the date.");
-    expect(reply).toContain("nothing delivered");
+    if (parentOnly) {
+      expect(reply).toContain("Check the embargo privately.");
+      expect(reply).toContain("Dates → Critic: not sent");
+    } else expect(reply).toContain("nothing delivered");
     expect(turns).toBe(2);
     const feeds = join(dir, ".omp/agent/swarm");
     const file = (await readdir(feeds)).find(file => file.endsWith(".swarm"))!;
     const events = (await Bun.file(join(feeds, file)).text()).trim().split("\n").map(line => JSON.parse(line));
     expect(events.filter(e => e.kind === "close").map(e => e.state)).toEqual(["failed"]);
+    expect(events.at(-1).text).toContain("partial review");
+    if (parentOnly) {
+      expect(events.find(e => e.kind === "route" && e.from === "Dates")).toMatchObject({ via: "parent", recipients: [] });
+      expect(events.some(e => e.kind === "state" && e.from === "Critic" && e.round === 2)).toBe(false);
+    }
   } finally {
     server.stop(true);
     await rm(dir, { recursive: true, force: true });
@@ -666,7 +679,7 @@ test.each(["/swarm Compare release dates", "Use a swarm to compare release dates
   try {
     const [exit, out, err] = await runFixture(dir, server.url, request, { direct: true });
     expect(exit, out + err).toBe(0);
-    expect(workers).toBe(4);
+    expect(workers).toBe(8);
     expect(parentTurns).toBe(4);
     expect(advisorPhases).toEqual(["challenge", "reassess"]);
     const dirpath = join(dir, ".omp/agent/swarm");
@@ -725,8 +738,10 @@ test("a short unflagged command discovers the live board and reassigns only the 
     expect(code, diagnostic).toBe(0);
     expect(active, diagnostic).toHaveLength(1);
     expect(guided, diagnostic).toBe(true);
-    expect(models.sort(), diagnostic).toEqual(["boundless/deepseek-v4.1-flash-1214-abliterated",
-      "deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro"]);
+    expect(models.sort(), diagnostic).toEqual([
+      "boundless/deepseek-v4.1-flash-1214-abliterated", "boundless/deepseek-v4.1-flash-1214-abliterated",
+      "deepseek/deepseek-v4.1-flash-1214", "moonshotai/kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro",
+    ]);
     expect((await readdir(feeds)).filter(name => name.endsWith(".live"))).toEqual([]);
     const rows = (await Bun.file(join(feeds, active[0].replace(".live", ".swarm"))).text()).trim().split("\n").map(line => JSON.parse(line));
     expect(rows.some(row => row.from === "Analyst" && row.model === "abliterated" && row.state === "running")).toBe(true);

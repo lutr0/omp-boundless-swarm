@@ -86,7 +86,7 @@ export async function createDecision(
             content: JSON.stringify({ post: post.text, focuses: peers.map(member => member.focus) }),
             timestamp: Date.now(),
           }],
-        }, key, request);
+        }, key, request, "route");
         if (reply.stopReason !== "stop") return boundlessFailure("did not finish successfully");
         let text = "";
         for (const block of reply.content) {

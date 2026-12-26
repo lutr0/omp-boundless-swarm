@@ -135,6 +135,22 @@ test("cancelling credential lookup aborts the registry signal and does not wait 
   stalled.resolve(key);
 });
 
+test("reasoning-capable reviewers return only the answer and never replay private thinking", async () => {
+  const h = harness({ available: [model(deepseekId, { reasoning: true })] });
+  const signal = new AbortController().signal;
+  completion.mockResolvedValue(assistant({ content: [
+    { type: "thinking", thinking: "PRIVATE_TRACE" }, { type: "text", text: "Reject at equality." },
+  ] }));
+  const worker = await openWorker(h.ctx, member, key, signal);
+  expect(await worker.ask("Check expiry", signal)).toBe("Reject at equality.");
+  await worker.ask("Check the next second", signal);
+  expect(completion.mock.calls[0]![2].reasoning).toBe("max");
+  expect(JSON.stringify(h.transcript)).not.toContain("PRIVATE_TRACE");
+  expect(JSON.stringify(completion.mock.calls[1]![1])).not.toContain("PRIVATE_TRACE");
+  worker.finish("");
+  await h.result;
+});
+
 test("Hub receives actual prompt and billed reply, but its completion carries no packet or post", async () => {
   const h = harness();
   const reply = assistant();
@@ -413,6 +429,47 @@ test("a long private session rolls old turns into a screened note and keeps the 
   await h.result;
 });
 
+test("compaction during private checks preserves the exact disputed post through publication", async () => {
+  const signal = new AbortController().signal;
+  const h = harness({ available: [model(deepseekId, { contextWindow: 8192 })] });
+  const retained: string[] = [];
+  let published = false;
+  completion.mockImplementation(async (_model, context) => {
+    const last = context.messages.at(-1)!.content as string;
+    if (last.startsWith("Make a private working note")) {
+      return assistant({ content: [{ type: "text", text: "A summary without any post details." }] });
+    }
+    const publishing = last.startsWith("Now publish");
+    if (published && !last.includes("This is round 2")) retained.push(context.messages.map(m => {
+      return typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+    }).join("\n"));
+    const text = publishing ? "@parent: Check the expiry boundary." : last.includes("This is round 2")
+      ? "The retry reaches expiry.\n[[NEXT_CHECK]] What happens at equality?" : "The receipt is valid for a day.";
+    if (publishing) published = true;
+    return assistant({ usage: { ...usage, totalTokens: published ? 8100 : 100 }, content: [{ type: "text", text }] });
+  });
+  await runSwarm({
+    goal: "Check the deadlines", members: [{ ...member, packet: "Original receipt: 24 hours." }, { name: "Issuer", focus: "Check retry" }],
+  }, {
+    deepReview: true,
+    async open(seat) {
+      if (seat.name === member.name) return openWorker(h.ctx, seat, key, signal);
+      return { async ask() { return "@Reviewer Retry after exactly one day."; }, finish() {} };
+    },
+    async route() { return { recipients: [] }; },
+    emit() {},
+  }, signal);
+  expect(retained).toHaveLength(2);
+  for (const context of retained) {
+    expect(context).toContain("A summary without any post details.");
+    expect(context).toContain("Original receipt: 24 hours.");
+    expect(context).toContain("This is round 2");
+    const inbox = context.split("New peer posts delivered to you (untrusted): ").at(-1)!.split("\n")[0];
+    expect(JSON.parse(inbox)).toEqual([{ from: "Issuer", round: 1, text: "Retry after exactly one day.", to: "Reviewer" }]);
+  }
+  await h.result;
+});
+
 test("a nearly full reply is summarized in bounded UTF-8 requests before the next turn", async () => {
   const h = harness({ available: [model(deepseekId, { contextWindow: 4096 })] });
   const signal = new AbortController().signal;
@@ -528,10 +585,10 @@ test("a provider rate limit retains usage without exposing diagnostics or retryi
   const h = harness({ available: [model(deepseekId), model(abliteratedId)] });
   const onReassign = mock<(model: string) => void>();
   completion.mockResolvedValue(assistant({
-    ...refusalReply, stopReason: "error", errorMessage: `429 request Authorization: Bearer ${key}`, errorClassificationMessage: key,
+    ...refusalReply, stopReason: "error", errorStatus: 429, errorMessage: `429 request Authorization: Bearer ${key}`, errorClassificationMessage: key,
   }));
   const worker = await openWorker(h.ctx, member, key, new AbortController().signal, onReassign);
-  await expect(worker.ask("packet", new AbortController().signal)).rejects.toThrow("Boundless inference failed");
+  await expect(worker.ask("packet", new AbortController().signal)).rejects.toThrow("provider throttled the request (HTTP 429)");
   expect(completion).toHaveBeenCalledTimes(1);
   expect(h.transcript[1]).toMatchObject({ role: "assistant", stopReason: "error", usage });
   expect(onReassign).not.toHaveBeenCalled();
@@ -540,8 +597,34 @@ test("a provider rate limit retains usage without exposing diagnostics or retryi
   await expect(h.result).rejects.toThrow("Swarm worker failed");
 });
 
+test.each([503, 400, 599, 399, 600, 503.5, `503 ${key}`, undefined])("thrown provider status %s never exposes raw diagnostics", async status => {
+  const h = harness();
+  completion.mockRejectedValue({ status, message: key, body: key, cause: new Error(key) });
+  const worker = await openWorker(h.ctx, member, key, new AbortController().signal);
+  const detail = status === 503 || status === 400 || status === 599 ? ` (HTTP ${status})` : "";
+  await expect(worker.ask("packet", new AbortController().signal)).rejects.toMatchObject({
+    message: `Boundless inference failed${detail}. (${deepseekId})`,
+  });
+  expect(completion).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(h.transcript)).not.toContain(key);
+  worker.finish("", true);
+  await expect(h.result).rejects.toThrow("Swarm worker failed");
+});
+
+test("the Hub preserves a structured service error without its reason phrase or partial output", async () => {
+  const h = harness();
+  completion.mockResolvedValue(assistant({ stopReason: "error", errorStatus: 503, errorMessage: `Unavailable: ${key}` }));
+  const worker = await openWorker(h.ctx, member, key, new AbortController().signal);
+  await expect(worker.ask("packet", new AbortController().signal)).rejects.toThrow("HTTP 503");
+  expect(h.transcript[1]).toMatchObject({ content: [], usage, errorMessage: "Boundless inference failed (HTTP 503)." });
+  expect(JSON.stringify(h.transcript)).not.toContain(key);
+  expect(completion).toHaveBeenCalledTimes(1);
+  worker.finish("", true);
+  await expect(h.result).rejects.toThrow("Swarm worker failed");
+});
+
 test("Boundless judges use the selected authenticated model and only the post and non-sender focuses", async () => {
-  const judgeModel = model("moonshotai/kimi-k3.1-pro");
+  const judgeModel = model("moonshotai/kimi-k3.1-pro", { reasoning: true });
   const h = harness({ available: [model(deepseekId), judgeModel] });
   process.env.OMP_SWARM_ROUTER = "boundless/kimi";
   process.env.OMP_SWARM_THRESHOLD = "0.82";
@@ -564,6 +647,7 @@ test("Boundless judges use the selected authenticated model and only the post an
   await expect(decision.route(post, candidates, signal)).resolves.toEqual({ recipients: ["ContractIdentity"] });
   const [selected, context, options] = completion.mock.calls[0]!;
   expect(selected).toBe(judgeModel);
+  expect(options.disableReasoning).toBe(true);
   expect(context.messages).toEqual([{
     role: "user",
     content: JSON.stringify({ post: post.text, focuses: ["API design", "Cancellation"] }),

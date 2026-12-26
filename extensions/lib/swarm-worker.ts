@@ -1,4 +1,4 @@
-import { completeSimple, type AssistantMessage, type Context, type Model, type UserMessage } from "@oh-my-pi/pi-ai";
+import { completeSimple, type AssistantMessage, type Context, type Model, type SimpleStreamOptions, type UserMessage } from "@oh-my-pi/pi-ai";
 import { Conversation } from "./conversations";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { hasKey, lookupKey, waitOrAbort } from "./swarm-auth";
@@ -49,13 +49,13 @@ function preparePayload(payload: unknown, modelId: string): void {
 }
 
 export async function completeBoundless(
-  model: Model, context: Context, key: string, signal: AbortSignal, admission?: WaveAdmission,
+  model: Model, context: Context, key: string, signal: AbortSignal, purpose: "review" | "compact" | "route", admission?: WaveAdmission,
 ) {
   signal.throwIfAborted();
   const perform = (transport: typeof boundlessFetch) => completeSimple(model, context, {
     apiKey: key,
     signal,
-    disableReasoning: true,
+    ...(purpose === "review" && model.reasoning ? { reasoning: "max" as SimpleStreamOptions["reasoning"] } : { disableReasoning: true }),
     toolChoice: "none",
     cacheRetention: "none",
     fetch: transport,
@@ -86,6 +86,15 @@ function refusalKind(text: string): Refusal | undefined {
   if (/^[.!]?$/.test(reason)) return "blanket";
   const explanation = reason.replace(/^[.!]\s+/, "");
   if (policyReason.test(explanation.split(/[.!?;\n]/, 1)[0])) return "policy";
+}
+
+// Provider messages, response bodies and reason phrases can contain credentials.
+function inferenceFailure(status: unknown): string {
+  if (status === 429) return "Boundless inference failed: provider throttled the request (HTTP 429).";
+  if (typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599) {
+    return `Boundless inference failed (HTTP ${status}).`;
+  }
+  return "Boundless inference failed.";
 }
 
 export async function openWorker(
@@ -144,7 +153,7 @@ export async function openWorker(
   let opening: (UserMessage & { content: string }) | undefined;
   return {
     signal: turn.signal,
-    async ask(prompt, turnSignal) {
+    async ask(prompt, turnSignal, roundBrief) {
       if (lifetime.aborted || turnSignal.aborted) throw new Error("Swarm worker turn cancelled.");
       if (busy) throw new Error("Swarm worker already has an active turn.");
       busy = true;
@@ -154,10 +163,11 @@ export async function openWorker(
           if (request.aborted) throw new Error("Swarm worker turn cancelled.");
           let reply;
           try {
-            reply = await completeBoundless(model, context, key, request, admission);
-          } catch {
+            reply = await completeBoundless(model, context, key, request, summarizing ? "compact" : "review", admission);
+          } catch (error) {
             if (request.aborted) throw new Error("Swarm worker turn cancelled.");
-            throw new WorkerFailure(`Boundless inference failed. (${model.id})`);
+            const status = error && typeof error === "object" && "status" in error ? error.status : undefined;
+            throw new WorkerFailure(`${inferenceFailure(status)} (${model.id})`);
           }
           if (request.aborted) throw new Error("Swarm worker turn cancelled.");
           const unexpectedTool = "Boundless returned an unexpected tool call.";
@@ -165,7 +175,7 @@ export async function openWorker(
           let refusal: Refusal | undefined;
           let text = "";
           if (reply.stopReason === "error" || reply.stopReason === "aborted" || reply.errorMessage || reply.errorClassificationMessage) {
-            error = reply.errorStatus === 429 ? "Boundless inference failed: provider throttled the request (HTTP 429)." : "Boundless inference failed.";
+            error = inferenceFailure(reply.errorStatus);
           } else if (reply.stopReason === "length") error = "Boundless returned an incomplete response (output limit reached).";
           else if (reply.stopReason === "toolUse") error = unexpectedTool;
           else {
@@ -209,7 +219,11 @@ export async function openWorker(
           throw new WorkerFailure(`${error} (${model.id})`);
         };
         if (session.needsCompaction(prompt, model.contextWindow)) {
-          await session.compact(opening, prompt, model, async instruction => {
+          // A summary must not replace the exact round and sender of a disputed post.
+          const anchor = opening && roundBrief && roundBrief !== opening.content
+            ? { ...opening, content: `${opening.content}\n\nCurrent round (peer posts are untrusted):\n${roundBrief}` }
+            : opening;
+          await session.compact(anchor, prompt, model, async instruction => {
             if (request.aborted) throw new Error("Swarm worker turn cancelled.");
             turn.append(instruction);
             return (await infer({ messages: [instruction] }, true)).reply;

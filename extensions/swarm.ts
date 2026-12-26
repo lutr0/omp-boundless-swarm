@@ -20,7 +20,7 @@ import { Investigation } from "./lib/research";
 import { expandTracks } from "./lib/tracks";
 import { WaveAdmission } from "./lib/admission";
 import { ReviewerSessions } from "./lib/conversations";
-import { followThrough, instructions, parseRequest, usage, type Request } from "./lib/request";
+import { followThrough, instructions, parseRequest, synthesis, usage, type Request } from "./lib/request";
 import { installScouts } from "./lib/scouts";
 import { advisorProfile, describeRoles, discussionRoles, initializeRoles, loadRoles } from "./lib/roles";
 
@@ -202,7 +202,7 @@ const research = Type.Object({
     id: sourceId,
     anchor: Type.String({ minLength: 1, description: "Public primary URL or approved relative project path:line." }),
     excerpt: Type.String({ minLength: 1, description: "One screened primary excerpt, not worker prose." }),
-  }, { additionalProperties: false }), { minItems: 1, description: "Only new evidence; never reassign an existing source ID." }),
+  }, { additionalProperties: false }), { minItems: 1, description: "Only distinct new excerpts with fresh IDs. Refer to earlier same-scope evidence by its original ID in sourceIds, not here." }),
   challenge: optional(Type.String({ description: "Omit or null on the first wave per scope. Later: new objection and decisive check." })),
 }, { additionalProperties: false });
 
@@ -382,8 +382,8 @@ export default function swarm(pi: ExtensionAPI): void {
       next.has("public") && "Public scouts returned. Account for every batch. Check uncovered primary sources and compare unresolved claims with public research. Never include local material.",
       next.has("project") && "Project scouts returned. Account for every batch. Check uncovered files and use project research for unresolved behavior. Keep it separate from public evidence.",
       next.has("patch") && "A patch landed. Inspect the merged result, run focused checks against the original goal and independently review the actual changes. A worker's check is not integration evidence.",
-      next.has("research") && "Compare the sourced alternatives. Check conflicting predictions; follow up with fresh evidence only where it could change the decision.",
-      next.has("review") && "Test the strongest objection against the proposed result. Recruit scouts if it exposes an unverified premise.",
+      next.has("research") && "Compare the sourced alternatives. Resolve conflicting predictions at their original sources. Bring fresh evidence and a new challenge back to the relevant specialists where it could change the decision.",
+      next.has("review") && "Test the strongest objection against the proposed result. Collect evidence for unresolved external checks instead of asking reviewers to speculate. Return material results to the original specialists and an independent critic.",
     ].filter(Boolean);
     next.clear();
     return [
@@ -535,9 +535,7 @@ export default function swarm(pi: ExtensionAPI): void {
     // this stop hook. Every continuation may become the final turn.
     const resume = (guidance: string) => ({
       continue: true as const,
-      additionalContext: ctx.mode === "print" || ctx.mode === "json"
-        ? `${guidance} Only the final reply reaches the caller. Give a standalone answer to the original goal with the decisive evidence, requested details and any blockers. Never replace it with a status update or refer to a prior reply.`
-        : guidance,
+      additionalContext: `${guidance} ${ctx.mode === "print" || ctx.mode === "json" ? "Only the final reply reaches the caller. " : ""}${synthesis}`,
     });
     const progress = ticket.freshWaves + (ticket.activity?.completedBatches ?? 0);
     const correction = courseCorrection(ticket);
@@ -806,7 +804,7 @@ export default function swarm(pi: ExtensionAPI): void {
           name: Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$" }),
           focus: Type.String({ minLength: 1, description: "This member's independent assignment." }),
           continueFrom: optional(Type.Integer({ minimum: 1, description: "Resume this same named reviewer's latest completed wave in this run. Keep role, scope and private packet; reassign all prior research sourceIds. Omit for an independent reviewer." })),
-          handoff: optional(Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$", description: "Peer to challenge the opening finding. Requires multiple rounds." })),
+          handoff: optional(Type.String({ pattern: "^[A-Za-z][A-Za-z0-9]{0,31}$", description: "Required peer review of the opening finding. Allow multiple rounds. A parent-only opening leaves this handoff incomplete." })),
           role: optional(Type.String({ pattern: "^[a-z][a-z0-9_-]*$", description: "Discussion profile, e.g. tester or critic. Omit for an operator-pinned roster." })),
           packet: optional(Type.String({ description: "Screened evidence for this member only. Omit or null for research." })),
           sourceIds: optional(Type.Array(sourceId, { minItems: 1, description: "Research only: same-scope source IDs assigned to this worker." })),
@@ -818,7 +816,7 @@ export default function swarm(pi: ExtensionAPI): void {
           minItems: 2,
           description: "For an exact size or role order, enumerate every reviewer.",
         })),
-        rounds: optional(Type.Integer({ minimum: 1, description: "Omit to continue until no one has new messages." })),
+        rounds: optional(Type.Integer({ minimum: 1, description: "Leave unset for full depth: private evidence checks and peer exchanges continue to convergence. Set only for an explicit round limit; capped waves skip private passes." })),
         research: optional(research),
       }, { additionalProperties: false }),
       async execute(_toolCallId, input, signal, onUpdate, ctx) {
@@ -911,6 +909,7 @@ export default function swarm(pi: ExtensionAPI): void {
                 text: `Reassigned after refusal · ${model}` });
             }, admission, sessions.session(member.name)),
             coverage: text => emit({ kind: "state", from: "Swarm", state: "review", round: 0, text: `Wave ${wave}: ${text}` }),
+            deepReview: ticket.activation.kind !== "ratchet",
             directedOnly: decision.directedOnly,
             route: decision.route,
             emit(event, objection) {
@@ -949,7 +948,10 @@ export default function swarm(pi: ExtensionAPI): void {
           ticket.failed = cancelled || !feed || ticket.waves === wave;
           ticket.preflightFailed = !ticket.failed;
           if (!feed) throw error;
-          const message = cancelled ? "Swarm cancelled." : error instanceof Error ? error.message : String(error);
+          const reason = cancelled ? "Swarm cancelled." : error instanceof Error ? error.message : String(error);
+          const message = ticket.preflightFailed
+            ? `${reason} Wave ${wave} did not start; no wave or source IDs were consumed. Correct the setup before retrying.`
+            : reason;
           if (!cancelled || !engineStarted) feed.emit({ kind: "error", round: 0, from: "Swarm", text: message });
           throw new Error(`${message}\nSwarm feed: ${feed.id}`);
         } finally {

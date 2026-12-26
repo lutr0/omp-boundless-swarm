@@ -58,17 +58,17 @@ function readSource(input: Source, scope: Scope): Source {
 
 function mission(index: number, skeptic: boolean, followup: boolean, profile?: string): string {
   const role = index === 0 ? "Synthesize the strongest solution from your evidence."
-    : skeptic || profile === "critic" ? "Independently identify the strongest falsifier; do not assume a provisional answer."
+    : skeptic || profile === "critic" ? "Independently identify the strongest falsifier. Test it against the excerpts; report its effect rather than a hypothetical objection the evidence already rules out."
     : profile === "dreamer" ? "Propose a competing hypothesis. Cite the observation that motivates it; never cite speculation as a source."
     : profile === "tester" ? "Design a discriminating test against the baseline and challenge any proposal you receive."
     : profile === "analyst" ? "Synthesize the strongest solution from your evidence."
     : "Compare normalized facts, matching units, baselines and conditions.";
-  return `${role}${followup ? " Adversarially test the supplied challenge." : ""} Cite evidence IDs; distinguish unknowns; say what would reverse your view and name the next check.`;
+  return `${role}${followup ? " Adversarially test the supplied challenge." : ""} Cite evidence IDs inline in square brackets using only assigned excerpts. Tie each decisive claim to what the excerpt actually establishes. Distinguish unknowns from negative results. If uncertainty could reverse the decision, name the next check.`;
 }
 
 export class Investigation {
   readonly #sources = new Map<string, ScopedSource>();
-  readonly #excerpts = new Set<string>();
+  readonly #excerpts = new Map<string, string>();
   readonly #scopes: Record<Scope, ScopeLedger> = {
     public: { questions: new Set(), references: [] },
     project: { questions: new Set(), references: [] },
@@ -92,7 +92,7 @@ export class Investigation {
         throw new Error("A follow-up needs a new decision-changing challenge, not a repeated question or challenge.");
       }
     } else if (research.challenge !== undefined) {
-      throw new Error("The first wave in each research scope must start blind, without a challenge or provisional answer.");
+      throw new Error(`The first ${scope} research wave must start blind. Omit research.challenge or set it to null; do not supply a provisional answer.`);
     }
     if (!Array.isArray(research.sources) || !research.sources.length) {
       throw new Error("A research wave needs at least one source excerpt.");
@@ -100,7 +100,7 @@ export class Investigation {
 
     const waveIds = new Set<string>();
     const pending = new Map<string, Source>();
-    const pendingExcerpts = new Set<string>();
+    const pendingExcerpts = new Map<string, string>();
     for (const input of research.sources) {
       const source = readSource(input, scope);
       if (waveIds.has(source.id)) throw new Error("A research source ID may appear only once per wave.");
@@ -113,11 +113,17 @@ export class Investigation {
         continue;
       }
       const key = excerptKey(source.excerpt, scope);
-      if (this.#excerpts.has(key) || pendingExcerpts.has(key)) {
-        throw new Error("A research source excerpt cannot be relabelled with a different ID.");
+      const original = pendingExcerpts.get(key) ?? this.#excerpts.get(key);
+      if (original) {
+        const previousScope = this.#sources.get(original)?.scope;
+        if (previousScope && previousScope !== scope) {
+          throw new Error(`Source ${source.id} duplicates evidence from another scope. Supply distinct evidence for this scope.`);
+        }
+        const fix = previousScope ? "Supply at least one distinct new excerpt." : `Keep ${original} in research.sources.`;
+        throw new Error(`Source ${source.id} is a relabelled excerpt of ${original}. Remove ${source.id} from research.sources and use ${original} in sourceIds. ${fix}`);
       }
       pending.set(source.id, source);
-      pendingExcerpts.add(key);
+      pendingExcerpts.set(key, source.id);
     }
     if (pending.size === 0) throw new Error("A research wave needs at least one distinct new source excerpt.");
 
@@ -155,6 +161,7 @@ export class Investigation {
         ...(member.handoff === undefined ? {} : { handoff: member.handoff }),
         ...(member.model === undefined ? {} : { model: member.model }),
         focus,
+        sourceIds: member.sourceIds,
         researchRole: mission(index, skeptic, followup, profiles?.[index]?.role),
         packet,
       };
@@ -168,7 +175,7 @@ export class Investigation {
       this.#sources.set(id, { scope, source });
       ledger.references.push(`${id}: ${source.anchor}`);
     }
-    for (const key of pendingExcerpts) this.#excerpts.add(key);
+    for (const [key, id] of pendingExcerpts) this.#excerpts.set(key, id);
     ledger.questions.add(questionId);
     if (challengeId) ledger.questions.add(challengeId);
     return {

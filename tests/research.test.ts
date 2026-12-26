@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Investigation, type Research } from "../extensions/lib/research";
-import type { Plan } from "../extensions/lib/swarm-engine";
+import { runSwarm, type Plan } from "../extensions/lib/swarm-engine";
 import { expandTracks } from "../extensions/lib/tracks";
 
 const question = "Which proposal explains the controlled comparison?";
@@ -73,6 +73,32 @@ test("a blind wave gives each role only its own sources, preserving useful focus
   expect(input.members[0].packet).toBeUndefined();
 });
 
+test("readers can distinguish cited, unassigned and missing evidence without seeing anyone else's packet", async () => {
+  const input = pair(["S1"], ["S2"]);
+  input.members[0].handoff = "Skeptic";
+  const { plan } = new Investigation().prepare(input, wave([s1, s2]));
+  const prompts: string[] = [];
+  const summary = await runSwarm(plan, {
+    async open({ name }) {
+      return { async ask(prompt) {
+        if (name === "Analyst") return "Compare [S1, S2] with [S99].";
+        prompts.push(prompt);
+        return prompts.length === 1 ? "The S3 estimate changed [S2]." : "S2 is not comparable.";
+      }, finish() {} };
+    },
+    // The skeptic's opening reaches no peers but still belongs in the synthesis.
+    async route() { return { recipients: [] }; },
+    emit() {},
+  }, new AbortController().signal);
+  expect(prompts[1]).toContain("assigned evidence: S2, S99");
+  expect(prompts.join(" ")).not.toContain(s1.excerpt);
+  expect(summary).toContain("assigned evidence: S2, S99");
+  expect(summary).toContain("No bracketed source ID cited");
+  expect(summary).toContain("**Skeptic (round 1)**\n\n> The S3 estimate changed [S2].");
+  expect(summary).toContain("S2 is not comparable.");
+  expect(summary).not.toContain(s1.anchor);
+});
+
 test("follow-ups use a new challenge and new evidence without resending earlier excerpts", () => {
   const investigation = new Investigation();
   investigation.prepare(pair(["S1"], ["S1"]), wave([s1]));
@@ -101,7 +127,7 @@ test("scope changes start blind and do not carry forward another scope's sources
   const investigation = new Investigation();
   investigation.prepare(pair(["S1"], ["S1"]), wave([s1]));
   const project = { ...s2, anchor: "src/control comparison.ts:42" };
-  expect(() => investigation.prepare(pair(["S2"], ["S2"]), wave([project], { scope: "project", challenge }))).toThrow(/blind/i);
+  expect(() => investigation.prepare(pair(["S2"], ["S2"]), wave([project], { scope: "project", challenge }))).toThrow(/blind.*omit research\.challenge/i);
   expect(() => investigation.prepare(pair(["S1"], ["S2"]), wave([project], { scope: "project" }))).toThrow(/current scope/i);
 
   const prepared = investigation.prepare(pair(["S2"], ["S2"]), wave([project], { scope: "project" }));
@@ -120,11 +146,26 @@ test("source identity is immutable, and rejected waves commit neither IDs nor ch
   expect(() => investigation.prepare(pair(["S2"], ["S2"]), wave([input, s2], { challenge }))).toThrow(/changed content/i);
   expect(() => investigation.prepare(pair(["S2"], ["S2"]), wave([{ ...s1, anchor: s2.anchor }, s2], { challenge }))).toThrow(/changed content/i);
   const relabelled = { ...s2, excerpt: ` ${s1.excerpt.replace("common control", "common\n control")} ` };
-  expect(() => investigation.prepare(pair(["S1"], ["S2"]), wave([relabelled], { challenge }))).toThrow(/relabelled/i);
+  expect(() => investigation.prepare(pair(["S1"], ["S2"]), wave([relabelled], { challenge })))
+    .toThrow(/S2.*relabelled.*S1.*use S1 in sourceIds.*distinct new excerpt/);
   expect(() => investigation.prepare(pair(["S1"], ["S1"]), wave([s2], { challenge }))).toThrow(/assign every new/i);
   const prepared = investigation.prepare(pair(["S1"], ["S2"]), wave([{ ...s2, excerpt: "New evidence on retry." }], { challenge }));
   expect(JSON.parse(prepared.plan.members[0].packet!).sources).toEqual([s1]);
   expect(JSON.parse(prepared.plan.members[1].packet!).sources[0].excerpt).toBe("New evidence on retry.");
+});
+
+test("duplicate recovery keeps pending evidence, rolls back on rejection and hides other-scope IDs", () => {
+  const investigation = new Investigation();
+  const duplicate = { ...s2, excerpt: s1.excerpt };
+  expect(() => investigation.prepare(pair(["S1"], ["S2"]), wave([s1, duplicate])))
+    .toThrow(/S2.*use S1 in sourceIds.*Keep S1 in research.sources/);
+  const retry = investigation.prepare(pair(["S1"], ["S1"]), wave([s1]));
+  expect(retry.fresh).toBe(1);
+  const project = { ...duplicate, anchor: "limit.ts:1" };
+  expect(() => investigation.prepare(pair(["S2"], ["S2"]), wave([project], { scope: "project" })))
+    .toThrow(/^Source S2 duplicates evidence from another scope\. Supply distinct evidence for this scope\.$/);
+  const corrected = investigation.prepare(pair(["S2"], ["S2"]), wave([{ ...project, excerpt: "const limit = 10;" }], { scope: "project" }));
+  expect(corrected.references).toBe("S2: limit.ts:1");
 });
 
 test("research requires complete, explicit, unique assignments rather than caller packets", () => {
