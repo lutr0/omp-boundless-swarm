@@ -7,6 +7,9 @@ const cases = {
   branch: "only explicit resume reads the newest checkpoint on the current branch",
   rejectedGoal: "a rejected goal leaves the last saved feed selected",
   earlyGoal: "native goal completion is refused before the requested swarm work settles",
+  force: "only completed work unlocks execution; parallel calls cannot run past the solo allowance",
+  single: "a single native result cannot substitute for independent coverage",
+  passive: "mentioning swarm without starting work does not restrict ordinary tools",
   boards: "board picker offers live and saved swarms without replacing the current turn",
   continuation: "command tools remain available during native continuation and close on final end",
   steering: "reusing a displayed run header in a steered user prompt cannot inherit the original grant",
@@ -212,7 +215,7 @@ async function runningSwarm(earlySteers = [], command = "compare counts") {
       workers: names.map(name => ({ name, role: agent, state: "running" })) };
   }
 
-  const initial = [
+  const initial = command === "one worker" ? [await batch("project", "swarm-project", ["Count"])] : [
     await batch("project", "swarm-project", ["Count", "Bounds", "Samples"]),
     await batch("web", "swarm-web", ["Standards", "PriorArt"]),
   ];
@@ -234,6 +237,66 @@ async function runningSwarm(earlySteers = [], command = "compare counts") {
 }
 
 const scenarios = {
+  async force() {
+    const run = await runningSwarm();
+    const { session } = run;
+    const call = (toolName, input = {}) => session.dispatch("tool_call", { toolName, input });
+    assert.equal((await call("write", { path: "src/a.ts" })).block, true);
+    assert.equal((await call("bash", { command: "git status && touch output" })).block, true);
+    assert.equal((await call("eval")).block, true);
+    assert.equal((await call("bash", { command: "git diff --output=modified" })).block, true);
+    assert.equal((await call("lsp", { action: "rename" })).block, true);
+    assert.equal((await call("lsp", { action: "code_actions", apply: true })).block, true);
+    assert.equal(await call("write", { path: "agent://Count" }), undefined);
+    assert.equal(await call("read", { path: "git://diff" }), undefined);
+    const calls = await Promise.all(["read", "grep", "find", "web_search"].map(name => call(name)));
+    assert.deepEqual(calls.map(value => !!value?.block), [false, false, false, true]);
+    assert.equal(await call("todo"), undefined);
+    assert.equal(await call("wait"), undefined);
+    assert.equal((await call("read", { path: "a.ts" })).block, true);
+    run.settle();
+    assert.equal(await call("edit", { path: "a.ts" }), undefined);
+    for (let i = 0; i < 3; i++) assert.equal(await call("read", { path: "other.ts" }), undefined);
+    assert.equal((await call("find")).block, true);
+    assert.equal(await call("bash", { command: "bun test tests/a.test.ts" }), undefined);
+    assert.equal((await call("bash", { command: "bun test; cat secret.txt" })).block, true);
+    assert.equal(await call("read", { path: "agent://Count" }), undefined);
+    await session.dispatch("turn_end", { message: { role: "assistant", stopReason: "toolUse" }, toolResults: [{ toolName: "todo" }] });
+    assert.match(session.asides.at(-1).message.content, /uncovered claims/);
+    await session.end();
+    assert.equal(await call("edit"), undefined);
+    const readOnly = await runningSwarm([], "--read-only compare counts");
+    readOnly.settle();
+    assert.equal((await readOnly.session.dispatch("tool_call", { toolName: "write", input: { path: "a" } })).block, true);
+    for (const [toolName, input] of [["eval", {}], ["bash", { command: "touch a" }], ["lsp", { action: "rename_file" }]]) {
+      assert.equal((await readOnly.session.dispatch("tool_call", { toolName, input })).block, true);
+    }
+    assert.equal(await readOnly.session.dispatch("tool_call", { toolName: "lsp", input: { action: "rename", apply: false } }), undefined);
+    assert.equal(await readOnly.session.dispatch("tool_call", { toolName: "bash", input: { command: "git diff --stat" } }), undefined);
+    await readOnly.session.end();
+  },
+  async single() {
+    const run = await runningSwarm([], "one worker");
+    run.settle();
+    assert.equal((await run.session.dispatch("tool_call", { toolName: "edit", input: {} })).block, true);
+    const stop = { signal: new AbortController().signal, last_assistant_message: { role: "assistant", stopReason: "stop" } };
+    assert.match((await run.session.dispatch("session_stop", stop)).additionalContext, /two independent worker/);
+    assert.equal(await run.session.dispatch("session_stop", stop), undefined);
+    assert.equal((await run.events()).at(-1).state, "failed");
+    await run.session.end();
+  },
+  async passive() {
+    const session = host(swarm, [], [], true);
+    await session.start();
+    const prompt = "Explain how the swarm command works, no delegation.";
+    await session.dispatch("input", { source: "interactive", text: prompt });
+    await session.dispatch("before_agent_start", { reason: "prompt", prompt });
+    await session.deliver(userMessage(prompt));
+    for (let i = 0; i < 5; i++) {
+      assert.equal(await session.dispatch("tool_call", { toolName: "read", input: { path: "example" } }), undefined);
+    }
+    await session.end();
+  },
   async boards() {
     const branch = [];
     const session = host(swarm, branch, [], true);
@@ -451,6 +514,12 @@ const scenarios = {
     run.settle();
     assert.deepEqual(await run.index(), []);
     await session.deliver(userMessage("Please stop.", { steering: true }));
+    await session.dispatch("turn_end", {
+      message: { role: "assistant", stopReason: "toolUse", content: [
+        { type: "toolCall", id: "steer", name: "write", arguments: { path: "agent://Count", content: "Stop." } },
+      ] },
+      toolResults: [{ toolName: "write", toolCallId: "steer" }],
+    });
     await session.dispatch("turn_end", {
       message: { role: "assistant", stopReason: "toolUse" }, toolResults: [{ toolName: "swarm_work" }, { toolName: "todo" }],
     });

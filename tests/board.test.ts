@@ -198,6 +198,22 @@ plugins expect "2 of 24 directed links near the selected sender."
 `);
 }, 35000);
 
+boardSmoke("nested research owners and their independent roles are visible in Agents", () => {
+	const events = [
+		{ from: "Frontier", role: "wide-research", state: "running", text: "Task running" },
+		{ from: "Frontier.Scale", role: "project-scout", state: "complete", text: "Task completed" },
+		{ from: "Frontier.Rival", role: "research-critic", state: "running", text: "Task running" },
+	].map((event, i) => ({ kind: "state", at: 1700000000000 + i, round: 0, ...event }));
+	playBoard(events, `key Tab
+plugins expect "wide-research"
+plugins expect "Frontier.Scale"
+plugins expect "Frontier.Rival"
+plugins expect "research-critic"
+plugins expect "project-scout"
+shot nested-research
+`);
+}, 35000);
+
 boardSmoke("inspectors show styled field values and keep the model that produced each post", () => {
 	const events = [
 		{ kind: "state", from: "Tester2", state: "queued", text: "Queued.", role: "tester", model: "deepseek", assignment: "Check the cutoff." },

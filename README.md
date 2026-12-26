@@ -33,6 +33,14 @@ Suppose the queue retries for 48 hours but the payment gateway forgets a key aft
 
 The coordinator can bring a reviewer back with `continueFrom: 1` for a follow-up to wave 1. Use its latest completed wave, the same name, role, scope and private packet, and reassign all prior research source IDs. A new wave gets a separate inbox; reusing a name alone starts fresh. Steering clears saved reviewer conversations. These conversations last for the active run, not across restarts. `--resume` restores a comparison, not private transcripts.
 
+**Who does the work?** With `/swarm`, the coordinator gets three direct investigation calls between fresh results. It needs a reviewer wave or two successful workers before editing, running general shell commands or using eval. Planning, permissions, worker messages, status and diff inspection remain available. Once work lands, the coordinator can integrate it, recheck cited sources and run focused tests. This is a workflow guard, not a shell sandbox. A keyword mention alone does not restrict your tools.
+
+If an authorized `wide-research` or `wide-research-open` lead is available, the board shows its team under qualified names such as `Frontier.Scale`. Each lead needs a successful scout and a separate critic. An advisor asking for another revision requires fresh independent work in that scope while waves remain. If a limit, privacy rule or failure prevents coverage, report the gap rather than inventing another assignment.
+
+Boundless review starts without a fixed concurrency cap. A burst of 429s halves the in-flight request window once. New requests and retries queue together, honor `Retry-After`, and gain one slot per clean window of completed streams. Later waves, compaction, Boundless routing and advice share that window. Explicit task limits and provider retry rules still apply.
+
+In uncapped paired reviews, the recipient can test a delivered opening as soon as its own opening and assigned senders are ready, without waiting for unrelated pairs.
+
 **How deep does a review go?** By default, each reviewer checks the evidence privately before posting. A new check and a new result can extend that investigation without a preset pass count. Repeating a check or result ends the private loop. Only the final post is routed; private checks can appear in Agent Hub. The coordinator handles questions needing new sources or tools.
 
 Reviewers and the advisor request maximum reasoning on capable models. Each uncapped reviewer turn can make multiple model calls. An explicit round cap skips the extra private passes, as does native Ratchet. `--minutes=N`, `--waves=N`, cancellation and native Goal budgets still apply.

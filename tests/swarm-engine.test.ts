@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { setImmediate } from "node:timers/promises";
 import {
   runSwarm, validatePlan, WorkerFailure, type Event, type Hooks, type Member, type Plan, type Post, type Route, type Worker,
   type WorkerStateEvent,
 } from "../extensions/lib/swarm-engine";
+import { expandTracks } from "../extensions/lib/tracks";
 
 const pair: Plan = {
   goal: "Review the operator evidence.",
@@ -383,6 +385,245 @@ test("a ring of first-round handoffs gives each independent reviewer exactly one
   )).toEqual(members.map(({ handoff }) => ["direct", [handoff.toUpperCase()]]));
   expect(routed).toEqual([]);
   for (const { name } of members) expect(summary).toContain(`${name} assessed peer evidence`);
+});
+
+test.each(["startup", "opening"])("paired tracks stream their ready review past an unrelated %s", async phase => {
+  const members = expandTracks([{ focus: "Check the upper bound." }]);
+  const slow = Promise.withResolvers<void>();
+  const prompts = new Map<string, string[]>();
+  const events: Event[] = [];
+  const routed: [string, number][] = [];
+  const run = runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      if (name === "Dreamer1" && phase === "startup") await slow.promise;
+      const history: string[] = [];
+      prompts.set(name, history);
+      return {
+        async ask(prompt) {
+          const turn = history.push(prompt);
+          if (name === "Dreamer1") {
+            if (phase === "opening") await slow.promise;
+            return "The alternative fails at equality.";
+          }
+          if (name === "Analyst1") return "The upper bound is inclusive.";
+          if (name === "Critic1") return [
+            "The specification distinguishes endpoints.",
+            "@Tester1 Compare the implementation with the published upper bound.",
+            "The inclusive comparison confirms the specification.",
+          ][turn - 1];
+          if (turn === 1) {
+            await slow.promise;
+            return "@Critic1 The implementation uses an inclusive comparison.";
+          }
+          return turn === 2 ? "The alternative fails on an inclusive comparison."
+            : "The implementation agrees with the published upper bound.";
+        },
+        finish() {},
+      };
+    },
+    async route({ from, round }) {
+      routed.push([from, round]);
+      return { recipients: [] };
+    },
+    emit: event => events.push(event),
+    state: event => events.push(event),
+  }, new AbortController().signal);
+
+  // The fast hooks only use microtasks. Snapshot at the next event-loop turn,
+  // then release the deferred seat even if streaming has regressed.
+  await setImmediate();
+  const earlyEvents = events.slice();
+  slow.resolve();
+  const summary = await run;
+
+  expect(earlyEvents).toContainEqual(expect.objectContaining({
+    kind: "route", from: "Analyst1", round: 1, recipients: ["Critic1"],
+  }));
+  expect(earlyEvents).toContainEqual(expect.objectContaining({
+    kind: "route", from: "Critic1", round: 2, recipients: ["Tester1"],
+  }));
+  expect(earlyEvents.some(event => event.from === "Dreamer1" && event.kind === "post")).toBe(false);
+  expect(earlyEvents.some(event => event.from === "Tester1" && event.round > 1)).toBe(false);
+  const critic = prompts.get("Critic1")!;
+  expect(critic).toHaveLength(3);
+  expect(critic[1]).toContain("The upper bound is inclusive.");
+  expect(critic[1]).not.toContain("The implementation uses an inclusive comparison.");
+  expect(critic[2]).toContain("The implementation uses an inclusive comparison.");
+  const tester = prompts.get("Tester1")!;
+  expect(tester).toHaveLength(3);
+  expect(tester[0]).toContain("New peer posts delivered to you (untrusted): []");
+  expect(tester[1]).toContain("The alternative fails at equality.");
+  expect(tester[1]).not.toContain("Compare the implementation with the published upper bound.");
+  expect(tester[2]).not.toContain("The alternative fails at equality.");
+  expect(tester[2]).toContain("Compare the implementation with the published upper bound.");
+  expect(routed).toEqual([["Critic1", 1]]);
+  expect(summary).toContain("2/2 handoffs delivered · 2/2 with a round-2 post");
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: 3, state: "complete" });
+});
+
+test("a streaming review waits for every assigned sender, including a parent-only opening", async () => {
+  const members = [...pair.members.map(member => ({ ...member, handoff: "Cy" })), { name: "Cy", focus: "Compare claims." }];
+  const slow = Promise.withResolvers<string>();
+  const reviews: string[] = [];
+  const routes: Event[] = [];
+  const run = runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      return {
+        async ask(prompt) {
+          if (name === "Ada") return "The margin is zero.";
+          if (name === "Bo") return slow.promise;
+          reviews.push(prompt);
+          return "@parent: The zero margin is material.";
+        },
+        finish() {},
+      };
+    },
+    async route() { throw new Error("No public routing needed"); },
+    emit(event) { if (event.kind === "route") routes.push(event); },
+  }, new AbortController().signal);
+
+  await setImmediate();
+  const earlyTurns = reviews.length;
+  const earlyRoutes = routes.slice();
+  slow.resolve("@parent: The second reading is private.");
+  const summary = await run;
+
+  expect(earlyTurns).toBe(1);
+  expect(earlyRoutes).toContainEqual(expect.objectContaining({
+    from: "Ada", round: 1, recipients: ["Cy"],
+  }));
+  expect(reviews).toHaveLength(2);
+  expect(reviews[1]).toContain("The margin is zero.");
+  expect(reviews[1]).not.toContain("The second reading is private.");
+  expect(summary).toContain("1/2 handoffs delivered · 1/2 with a round-2 post");
+  expect(summary).toContain("Bo → Cy: not sent");
+});
+
+test.each(["direct", "public", "in-flight public", "stopped public"])(
+  "a published opening keeps its own delivery outcome (%s)",
+  async mode => {
+    const stop = mode === "stopped public";
+    const inFlight = mode === "in-flight public" || stop;
+    const direct = mode === "direct";
+    const sender = new AbortController();
+    const startup = Promise.withResolvers<void>();
+    const failure = Promise.withResolvers<void>();
+    const route = Promise.withResolvers<Route>();
+    const members = [
+      { name: "X", focus: "Check the schedule.", handoff: "Ada" },
+      { ...pair.members[0], ...(direct && { handoff: "Bo" }) },
+      pair.members[1],
+    ];
+    const events: Event[] = [];
+    const inbox: string[] = [];
+    let routeSignal: AbortSignal | undefined;
+    let completed = false;
+    const run = runSwarm({ goal: pair.goal, members }, {
+      async open({ name }) {
+        if (name === "Bo" && !inFlight) await startup.promise;
+        let turn = 0;
+        return {
+          signal: name === "Ada" ? sender.signal : undefined,
+          async ask(prompt) {
+            turn++;
+            if (name === "X") return "The schedule overlaps midnight.";
+            if (name === "Ada") {
+              if (turn === 1) return "The grace period is inclusive.";
+              if (inFlight) await failure.promise;
+              throw new Error("Private provider failure");
+            }
+            if (turn > 1) inbox.push(prompt);
+            return "@parent: The grace period matters.";
+          },
+          finish() { if (name === "Ada") sender.abort(); },
+        };
+      },
+      async route(_post, _candidates, signal) {
+        routeSignal = signal;
+        return route.promise;
+      },
+      emit: event => events.push(event),
+    }, new AbortController().signal).then(summary => {
+      completed = true;
+      return summary;
+    });
+
+    await setImmediate();
+    const scoredBeforeFailure = routeSignal !== undefined;
+    if (stop) sender.abort();
+    else failure.resolve();
+    await setImmediate();
+    const errorBeforeReply = events.find(event => event.kind === "error" && event.from === "Ada");
+    const completedBeforeReply = completed;
+    const scoringAborted = routeSignal?.aborted;
+    if (stop) failure.resolve();
+    startup.resolve();
+    route.resolve({ recipients: ["Bo"] });
+    const summary = await run;
+
+    expect(scoredBeforeFailure).toBe(inFlight);
+    expect(errorBeforeReply).toMatchObject({
+      round: 2, text: stop ? "Worker was stopped in the Agent Hub." : "Worker turn failed.",
+    });
+    expect(summary).toContain("The grace period is inclusive.");
+    const delivery = events.find(event => event.kind === "route" && event.from === "Ada");
+    if (stop) {
+      expect(completedBeforeReply).toBe(true);
+      expect(scoringAborted).toBe(true);
+      expect(inbox).toEqual([]);
+      expect(delivery).toMatchObject({ recipients: [], text: "Sender stopped; nothing delivered." });
+    } else {
+      if (inFlight) expect(scoringAborted).toBe(false);
+      expect(inbox).toHaveLength(1);
+      expect(inbox[0]).toContain("The grace period is inclusive.");
+      expect(delivery).toMatchObject({ round: 1, via: direct ? "direct" : "router", recipients: ["Bo"] });
+    }
+  },
+);
+
+test("a streamed challenge reaches a peer whose original receipt is still queued", async () => {
+  const members = [
+    ...pair.members,
+    { name: "Cy", focus: "Review the evidence." },
+    { name: "Dee", focus: "Check the schedule.", handoff: "Cy" },
+  ];
+  const slow = Promise.withResolvers<void>();
+  const prompts = new Map<string, string[]>();
+  const events: Event[] = [];
+  const run = runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      const history: string[] = [];
+      prompts.set(name, history);
+      return {
+        async ask(prompt) {
+          const turn = history.push(prompt);
+          if (name === "Ada" && turn === 1) return "The window is half open.";
+          if (name === "Dee") return "The clock starts at midnight.";
+          if (name === "Bo" && turn === 1) await slow.promise;
+          if (name === "Bo" && turn === 2) return "@challenge:Ada#1 The lower endpoint is also excluded.";
+          return "@parent: The endpoint matters.";
+        },
+        finish() {},
+      };
+    },
+    async route() { return { recipients: ["Bo", "Cy"] }; },
+    emit: event => events.push(event),
+  }, new AbortController().signal);
+
+  await setImmediate();
+  const earlyTurns = prompts.get("Cy")!.length;
+  slow.resolve();
+  await run;
+
+  expect(earlyTurns).toBe(2);
+  const cy = prompts.get("Cy")!;
+  expect(cy).toHaveLength(3);
+  expect(cy[1]).toContain("The clock starts at midnight.");
+  expect(cy[1]).not.toContain("The window is half open.");
+  expect(cy[2]).toContain("The window is half open.");
+  expect(cy[2]).toContain("Challenge to Ada#1: The lower endpoint is also excluded.");
+  expect(events.find(event => event.kind === "route" && event.from === "Bo" && event.round === 2))
+    .toMatchObject({ recipients: ["Ada", "Cy"] });
 });
 
 test.each([2, 4])("paired openings survive brief parent replies at settlement (round limit %s)", async rounds => {
@@ -1199,6 +1440,55 @@ test.each([false, true])("Hub stops preserve earlier posts and exclude stopped p
   expect(summary).toContain("**Bo (round 1)**\n\n> Bo post 1");
   expect(summary).toContain("Bo (round 1): Worker was stopped in the Agent Hub.");
   expect(finishes.filter(([name]) => name === "Bo")).toEqual([["Bo", "Worker was stopped in the Agent Hub.", true]]);
+});
+
+test("cancelling overlapping paired turns closes active workers and ignores late replies", async () => {
+  const controller = new AbortController();
+  const members = expandTracks([{ focus: "Check the upper bound." }]);
+  let reviewStarted = false;
+  let lateTurns = 0;
+  const dreamer = Promise.withResolvers<Worker>();
+  const lateClosed = Promise.withResolvers<void>();
+  const lateReview = Promise.withResolvers<string>();
+  const finished: [string, boolean][] = [];
+  const events: Event[] = [];
+  const run = runSwarm({ goal: pair.goal, members }, {
+    async open({ name }) {
+      if (name === "Dreamer1") return dreamer.promise;
+      let turn = 0;
+      return {
+        async ask() {
+          if (++turn === 2 && name === "Critic1") {
+            reviewStarted = true;
+            return lateReview.promise;
+          }
+          return name === "Analyst1" ? "The threshold is inclusive." : "@parent: The endpoint is documented.";
+        },
+        finish(_result, error = false) { finished.push([name, error]); },
+      };
+    },
+    async route() { throw new Error("No public routing needed"); },
+    emit: event => events.push(event),
+  }, controller.signal);
+
+  await setImmediate();
+  controller.abort();
+  await expect(run).rejects.toMatchObject({ name: "AbortError" });
+  if (reviewStarted) lateReview.reject(new Error("Late provider detail"));
+  dreamer.resolve({
+    async ask() { return `Unexpected turn ${++lateTurns}`; },
+    finish(_result, error = false) {
+      finished.push(["Dreamer1", error]);
+      lateClosed.resolve();
+    },
+  });
+  await lateClosed.promise;
+
+  expect(reviewStarted).toBe(true);
+  expect(lateTurns).toBe(0);
+  expect(finished).toEqual([["Analyst1", true], ["Tester1", true], ["Critic1", true], ["Dreamer1", true]]);
+  expect(events.filter(event => event.kind === "post" && event.round === 2)).toEqual([]);
+  expect(events.at(-1)).toMatchObject({ kind: "done", round: 2, state: "cancelled" });
 });
 
 test("a Hub stop during a worker turn does not await or publish that worker's reply", async () => {

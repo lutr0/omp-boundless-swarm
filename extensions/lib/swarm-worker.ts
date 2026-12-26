@@ -50,6 +50,7 @@ function preparePayload(payload: unknown, modelId: string): void {
 
 export async function completeBoundless(
   model: Model, context: Context, key: string, signal: AbortSignal, purpose: "review" | "compact" | "route", admission?: WaveAdmission,
+  onActive?: (active: boolean) => void,
 ) {
   signal.throwIfAborted();
   const perform = (transport: typeof boundlessFetch) => completeSimple(model, context, {
@@ -61,7 +62,7 @@ export async function completeBoundless(
     fetch: transport,
     onPayload: payload => preparePayload(payload, model.id),
   });
-  const reply = await waitOrAbort(admission ? admission.run(boundlessFetch, signal, perform) : perform(boundlessFetch), signal);
+  const reply = await waitOrAbort(admission ? admission.run(boundlessFetch, signal, perform, onActive) : perform(boundlessFetch), signal);
   signal.throwIfAborted();
   return reply;
 }

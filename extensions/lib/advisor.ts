@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { Worker } from "./swarm-engine";
+import type { WaveAdmission } from "./admission";
 import { containsSensitiveText, sensitiveText } from "./swarm-safety";
 import { boundlessKey, openWorker } from "./swarm-worker";
 
@@ -60,7 +61,7 @@ export function parseAdvice(output: unknown, reassessment: boolean): Advice {
 
 export async function consultAdvisor(
   ctx: ExtensionContext, profile: { model?: string; instructions: string }, scope: AdviceScope,
-  proposal: Proposal, prior: Prior | undefined, signal: AbortSignal,
+  proposal: Proposal, prior: Prior | undefined, signal: AbortSignal, admission?: WaveAdmission,
 ): Promise<Advice> {
   if (signal.aborted) throw new Error(cancelled);
   if (sensitiveText(profile.model)) throw new Error(secretInput);
@@ -73,7 +74,7 @@ export async function consultAdvisor(
       const key = await boundlessKey(ctx, signal);
       worker = await openWorker(ctx, {
         name: "SwarmAdvisor", role: "advisor", focus: "Challenge the screened swarm proposal", model: profile.model,
-      }, key, signal);
+      }, key, signal, undefined, admission);
       output = await worker.ask(prompt, signal);
     } catch {
       if (signal.aborted || worker?.signal?.aborted) throw new Error(cancelled);

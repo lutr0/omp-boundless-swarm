@@ -1,6 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { Hooks, Route } from "./swarm-engine";
+import { WaveAdmission } from "./admission";
 import { jevKey, routePost } from "./swarm-jev";
 import { boundlessKey, completeBoundless, isBoundlessJudgeAlias, resolveWorker } from "./swarm-worker";
 
@@ -36,7 +37,7 @@ function directed(): DecisionProvider {
 }
 
 export async function createDecision(
-  ctx: ExtensionContext, directedOnly: boolean, signal: AbortSignal,
+  ctx: ExtensionContext, directedOnly: boolean, signal: AbortSignal, admission?: WaveAdmission,
 ): Promise<DecisionProvider> {
   if (directedOnly) return directed();
   const choice = process.env.OMP_SWARM_ROUTER ?? "typesafe";
@@ -66,6 +67,7 @@ export async function createDecision(
     throw new Error("The selected Boundless routing model is unavailable at the canonical Boundless endpoint.");
   }
   const key = await boundlessKey(ctx, signal);
+  const gate = admission ?? new WaveAdmission();
   return {
     label: `Boundless (${alias})`, directedOnly: false,
     async route(post, candidates, turn) {
@@ -76,8 +78,13 @@ export async function createDecision(
       const sender = post.from.toLowerCase();
       const peers = candidates.filter(member => member.name.toLowerCase() !== sender);
       if (peers.length === 0) return { recipients: [] };
-      const deadline = AbortSignal.timeout(judgeTimeoutMs);
-      const request = AbortSignal.any([turn, deadline]);
+      const deadline = new AbortController();
+      const request = AbortSignal.any([turn, deadline.signal]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onActive = (active: boolean) => {
+        if (active) timer = setTimeout(() => deadline.abort(), judgeTimeoutMs);
+        else clearTimeout(timer);
+      };
       try {
         const reply = await completeBoundless(model, {
           systemPrompt: [judgeInstructions],
@@ -86,7 +93,7 @@ export async function createDecision(
             content: JSON.stringify({ post: post.text, focuses: peers.map(member => member.focus) }),
             timestamp: Date.now(),
           }],
-        }, key, request, "route");
+        }, key, request, "route", gate, onActive);
         if (reply.stopReason !== "stop") return boundlessFailure("did not finish successfully");
         let text = "";
         for (const block of reply.content) {
@@ -108,8 +115,10 @@ export async function createDecision(
         return { recipients };
       } catch {
         if (turn.aborted) return boundlessFailure("cancelled");
-        if (deadline.aborted) return boundlessFailure("timed out");
+        if (deadline.signal.aborted) return boundlessFailure("timed out");
         return boundlessFailure("request failed");
+      } finally {
+        clearTimeout(timer);
       }
     },
   };

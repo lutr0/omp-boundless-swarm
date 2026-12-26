@@ -752,7 +752,7 @@ test("a short unflagged command discovers the live board and reassigns only the 
   }
 }, 16000);
 
-test.each(["missing", "ignored", "revised"] as const)("native advisor settlement: %s", async scenario => {
+test.each(["missing", "ignored", "revised", "independent", "returning"] as const)("native advisor settlement: %s", async scenario => {
   const dir = await mkdtemp(join(tmpdir(), "swarm-advisor-"));
   const goalMarker = "cedar-window";
   const packetMarker = "turquoise-pomegranate";
@@ -776,6 +776,9 @@ test.each(["missing", "ignored", "revised"] as const)("native advisor settlement
   const coordinatorSteps: string[] = [];
   const workerPrompts: string[] = [];
   let parentPrompt: string | undefined;
+  let followup = false;
+  const needsCheck = scenario === "independent" || scenario === "returning";
+  let submitted = false;
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
@@ -794,10 +797,26 @@ test.each(["missing", "ignored", "revised"] as const)("native advisor settlement
       }
       if (model !== "parent") {
         workerPrompts.push(transcript);
-        return answer("The preview row is twenty; the stable row is ten.");
+        return answer(followup ? "The stable entry labels its unit as items." : "The preview row is twenty; the stable row is ten.");
       }
       if (!tools || !messages.some(message => message.role === "user")) {
         return Response.json({ model, choices: [{ message: { role: "assistant", content: "391" }, finish_reason: "stop" }] });
+      }
+      if (needsCheck && !step && !followup &&
+          messages.some(m => m.role === "tool" && JSON.stringify(m.content).includes("Independent follow-up outstanding") &&
+            !JSON.stringify(m.content).includes("Advisor revise"))) {
+        followup = true;
+        return fixtureCall(model, "check_units", "swarm", {
+          goal: "Verify units independently.", rounds: 1,
+          members: scenario === "returning" ? [
+            { name: "Reader", continueFrom: 1, focus: "Read units.", packet: privatePacket },
+            { name: "Critic", continueFrom: 1, focus: "Test the job count interpretation." },
+          ] : [{ name: "Units", focus: "Read units." }, { name: "Rival", focus: "Test the job count interpretation." }],
+        });
+      }
+      if (followup && !submitted && !step && messages.some(m => m.role === "tool" && JSON.stringify(m.content).includes("labels its unit"))) {
+        submitted = true;
+        return fixtureCall(model, "after_check", "swarm_advice", { scope: "review", ...stronger });
       }
       if (step) {
         const submit = (proposal: typeof opening) => fixtureCall(model, `proposal_${messages.length}`, "swarm_advice", {
@@ -833,23 +852,28 @@ test.each(["missing", "ignored", "revised"] as const)("native advisor settlement
     },
   });
   try {
-    const [exit, out, err] = await runFixture(dir, server.url, `/swarm --verify --waves=1 ${rawGoal}`, {
+    const [exit, out, err] = await runFixture(dir, server.url, `/swarm --verify --waves=${needsCheck ? 2 : 1} ${rawGoal}`, {
       direct: true, check: `await Bun.write("check-ran", "yes")`,
     });
     const diagnostic = JSON.stringify({ exit, out, err, coordinatorSteps });
     expect(exit, diagnostic).toBe(0);
     expect(parentPrompt).toContain(goalMarker);
-    expect(workerPrompts.filter(prompt => prompt.includes(packetMarker))).toHaveLength(1);
+    expect(workerPrompts.filter(prompt => prompt.includes(packetMarker))).toHaveLength(scenario === "returning" ? 2 : 1);
     const feeds = join(dir, ".omp/agent/swarm");
     const boards = (await readdir(feeds)).filter(file => file.endsWith(".swarm"));
     expect(boards).toHaveLength(1);
     const events = (await Bun.file(join(feeds, boards[0])).text()).trim().split("\n").map(line => JSON.parse(line));
-    const completed = scenario === "revised";
+    const completed = scenario === "revised" || scenario === "independent";
+    if (needsCheck) {
+      expect(followup && submitted, diagnostic).toBe(true);
+      expect(events.filter(event => event.kind === "start").map(event => event.wave)).toEqual([1, 2]);
+    }
     expect(events.filter(event => event.kind === "close").map(event => event.state), diagnostic)
       .toEqual([completed ? "complete" : "failed"]);
     expect(await Bun.file(join(dir, "check-ran")).exists()).toBe(completed);
     expect(advisorRequests.map(request => request.phase), diagnostic)
-      .toEqual(completed ? ["challenge", "reassess", "reassess"] : scenario === "ignored" ? ["challenge"] : []);
+      .toEqual(completed ? ["challenge", "reassess", "reassess"] : scenario === "returning" ? ["challenge", "reassess"]
+        : scenario === "ignored" ? ["challenge"] : []);
     for (const request of advisorRequests) {
       expect(request.tools?.length ?? 0).toBe(0);
       expect(request.text).toContain("Scope: review");

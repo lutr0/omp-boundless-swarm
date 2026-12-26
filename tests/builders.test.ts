@@ -366,6 +366,9 @@ nativeTest("native swarm task confines edits and checks to ovnfs, then applies t
       const [code, stdout, stderr] = await Promise.all([omp.exited, omp.stdout.text(), omp.stderr.text()]);
       if (code !== 0 || !stdout.includes(marker)) throw new Error([stdout, stderr].filter(Boolean).join("\n"));
       expect(await readFile(specimen, "utf8")).toBe(expected);
+      if (scenario === "valid" || scenario === "cycle") {
+        expect(await readFile(join(repo, "expected.txt"), "utf8")).toBe(scenario === "valid" ? "after\n" : "version A\n");
+      }
       if (scenario === "cycle") {
         expect(stderr, stdout).toContain("without repair progress");
         const feeds = join(environment.PI_CODING_AGENT_DIR, "swarm");
@@ -383,7 +386,7 @@ nativeTest("native swarm task confines edits and checks to ovnfs, then applies t
         const successful = runs.filter(events => events.some(event =>
           event.role === "swarm-builder" && event.state === "complete"));
         expect(successful.flatMap(events => events.filter(event => event.role === "swarm-builder" && event.state === "complete"))
-          .map(event => event.text)).toEqual(["Task completed · batch patch applied; verify combined changes"]);
+          .map(event => event.text)).toEqual(Array(2).fill("Task completed · batch patch applied; verify combined changes"));
         expect(successful.flatMap(events => events.filter(event => event.kind === "close"))
           .map(event => event.state)).toEqual(["complete"]);
       }
@@ -409,6 +412,7 @@ const workerTask = {
   ...${JSON.stringify({ ...item, name: "BuildFixture" })},
   task: relativeTicket.replace("specimen.txt", () => specimen),
 };
+const contract = { ...workerTask, name: "Contract", task: "Write the output contract in expected.txt only." };
 const call = (name, args, phase = name) => ({ type: "toolCall", id: "fixture-" + phase, name, arguments: args });
 const edit = (path, replacement, phase) => call("edit", { input: "@@:open " + path + "\\n@@:find\\nbefore\\n@@:rep\\n" + replacement }, phase);
 const shellQuote = value => "'" + value.replaceAll("'", "'\\\\''") + "'";
@@ -442,6 +446,10 @@ export default function (pi) {
         if (advice && !(adviceStep?.kind === "result" && adviceStep.verdict === "accepted")) {
           next = advice.call ? call("swarm_advice", advice.call, "advice-" + guarded.messages.length)
             : { type: "text", text: advice.content };
+        } else if (worker && JSON.stringify(guarded.messages.findLast(entry => entry.role === "user")).includes("expected.txt")) {
+          if (last?.isError) throw new Error("Contract failed: " + JSON.stringify(last.content));
+          next = last ? { type: "text", text: "Saved the independent output contract." }
+            : call("write", { path: "expected.txt", content: scenario === "valid" ? "after\\n" : "version A\\n" });
         } else if (scenario === "cycle") {
           if (last?.isError) throw new Error("Cycle failed: " + JSON.stringify(last.content));
           if (worker) {
@@ -453,11 +461,13 @@ export default function (pi) {
             const step = history.includes("Repair attempt 2.") ? 2 : history.includes("Repair attempt 1.") ? 1 : 0;
             next = !last || !history.includes("fixture-cycle-" + step)
               ? call("task", { context: "Disposable fixture.", tasks: [{ ...workerTask, isolated: true, name: "Cycle" + step,
-                task: "Select version " + (step === 1 ? "B" : "A") + " for specimen.txt" }] }, "cycle-" + step)
+                task: "Select version " + (step === 1 ? "B" : "A") + " for specimen.txt" }, ...(step === 0 ? [contract] : [])] }, "cycle-" + step)
               : { type: "text", text: "PATCH_CYCLE" };
           }
         } else if (!worker && !last) {
-          next = call("task", { context: "Trusted first-party fixture.", tasks: [{ ...workerTask, isolated: scenario === "omitted" ? undefined : true }] });
+          next = call("task", { context: "Trusted first-party fixture.", tasks: [
+            { ...workerTask, isolated: scenario === "omitted" ? undefined : true }, ...(scenario === "valid" ? [contract] : []),
+          ] });
         } else if (worker && !last) {
           const ticket = JSON.stringify(guarded.messages.findLast(entry => entry.role === "user"));
           const relative = ticket?.replace("Update only ./", "Update only ");

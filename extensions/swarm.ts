@@ -8,7 +8,8 @@ import { runSwarm, validatePlan } from "./lib/swarm-engine";
 import { availableBoards, createFeed, openBoard, resolveRunId, showFeed, type Feed } from "./lib/swarm-feed";
 import { createDecision } from "./lib/decision";
 import { delivered, explicitPrint, fromBridge, installKeyword, operatorSteer, type Activation } from "./lib/activation";
-import { Activity, installActivity } from "./lib/activity";
+import { Activity, installActivity, isTrackedLead } from "./lib/activity";
+import { coordinating, Delegation, mutating } from "./lib/delegation";
 import { consultAdvisor } from "./lib/advisor";
 import { DecisionReview } from "./lib/review";
 import { enterMode, hasDriver, verificationArgs, verify } from "./lib/control";
@@ -40,6 +41,9 @@ type Ticket = {
   investigation: Investigation;
   sessions: ReviewerSessions;
   review: DecisionReview;
+  delegation: Delegation;
+  admission: WaveAdmission;
+  replenish?: boolean;
   next: Set<"public" | "project" | "patch" | "research" | "review">;
   advising?: AbortController;
   handoff: Handoff;
@@ -95,15 +99,22 @@ function needsCheckpoint({ request, handoff, waves }: Ticket): boolean {
   return request.persistent && waves > 0 && handoff.current?.wave !== waves;
 }
 
+function hasTeam(ticket: Ticket) {
+  return ticket.freshWaves > 0 || (ticket.activity?.completedWorkers ?? 0) >= 2;
+}
+
 function missingWork(ticket: Ticket): string | undefined {
   const { request, waves } = ticket;
   if (needsCheckpoint(ticket)) return `missing checkpoint for wave ${waves}`;
   if (ticket.preflightFailed) return "review setup failed before dispatch";
-  if (waves || ticket.activation.kind !== "command") return;
+  if (ticket.activity?.missingFanout && !ticket.activity.pending) return "research lead missing an independent scout and critic";
+  if (ticket.delegation.gap) return ticket.delegation.gap;
+  if (waves || ticket.activation.kind === "ratchet" || (ticket.activation.kind === "keyword" && !ticket.activity)) return;
   const required = request.agents ?? request.roles?.length;
   if (required !== undefined) return `the requested opening wave of ${required} reviewers never ran`;
   if (request.research) return "no source-backed review wave ran";
   if (!ticket.activity?.completedBatches) return "no review wave or native swarm batch completed";
+  if (!hasTeam(ticket)) return "fewer than two independent worker results; delegate the uncovered check";
 }
 
 function completionGaps(ticket: Ticket) {
@@ -323,6 +334,7 @@ export default function swarm(pi: ExtensionAPI): void {
     const ticket: Ticket = {
       sessionId: ctx.sessionManager.getSessionId(), activation, request, argv, handoff, roles,
       investigation: new Investigation(), sessions: new ReviewerSessions(), review: new DecisionReview(), next: new Set(),
+      delegation: new Delegation(), admission: new WaveAdmission(),
       waves: 0, observations: new Set(), freshWaves: 0, reviewed: 0, failed: false, pendingSteers: 0,
       deadline: Date.now() + duration, lifetime: new AbortController(), repairs: 0, repairProgress: false, verified: false,
     };
@@ -364,7 +376,7 @@ export default function swarm(pi: ExtensionAPI): void {
     const issue = failed ? "Native work failed or is unconfirmed" : missingWork(ticket);
     if (!issue) return;
     const reason = failed ? "recovery" : ticket.activity ? "review" : "dispatch";
-    if (reason === "review" && !ticket.request.research && !ticket.request.roles && !ticket.request.agents) return;
+    if (ticket.delegation.gap && ticket.waves >= ticket.request.waves) return;
     if (ticket.nudged?.has(reason)) return;
     (ticket.nudged ??= new Set()).add(reason);
     ticket.feed?.emit({ kind: "state", state: "review", from: "Swarm", round: 0, text: `Auto-steer · ${issue}` });
@@ -442,8 +454,10 @@ export default function swarm(pi: ExtensionAPI): void {
     const ticket = currentConsent(ctx);
     return ctx.agent.kind === "main" && ticket?.request.persistent && !ticket.failed && !active ? ticket : undefined;
   });
+  // Rebound per task. Scheduling a child is not proof it delivered evidence.
+  const lead = new Delegation();
   installActivity(pi, ctx => ctx.agent.kind === "main" && consent?.sessionId === ctx.sessionManager.getSessionId()
-    ? consent?.activity : undefined, appliedTaskPatch);
+    ? consent?.activity : undefined, appliedTaskPatch, () => lead.settled());
 
   pi.on("message_start", async (event, ctx) => {
     const ticket = consent;
@@ -456,6 +470,8 @@ export default function swarm(pi: ExtensionAPI): void {
         ticket.operatorDirected = true;
         ticket.advising?.abort();
         ticket.review.steered();
+        ticket.delegation = new Delegation();
+        ticket.replenish = false;
         ticket.sessions = new ReviewerSessions();
         ticket.pendingSteers++;
         recordSteers(ticket);
@@ -482,14 +498,24 @@ export default function swarm(pi: ExtensionAPI): void {
     if (ticket.operatorDirected) {
       // A status lookup, join or todo update can be part of stopping. Only
       // substantive work shows the coordinator chose to continue.
-      if (!event.toolResults.some(result => !result.isError &&
-          /^(task|swarm|swarm_advice|read|find|grep|glob|web_search|edit|write|bash)$/.test(result.toolName))) return;
+      const calls = event.message.content;
+      if (!event.toolResults.some(result => {
+        if (result.isError || !/^(task|swarm|swarm_advice|read|find|grep|glob|web_search|edit|write|bash|eval|lsp|ast_edit)$/.test(result.toolName)) return false;
+        if (result.toolName !== "read" && result.toolName !== "write" && result.toolName !== "bash") return true;
+        const call = calls?.find(block => block.type === "toolCall" && block.id === result.toolCallId);
+        return call?.type === "toolCall" && !coordinating(result.toolName, call.arguments);
+      })) return;
       ticket.operatorDirected = false;
       ticket.scoped = false;
       return;
     }
+    if (ticket.replenish && !ticket.activity?.failed && !dispatchRefusal(ticket) && !needsCheckpoint(ticket)) {
+      ticket.replenish = false;
+      await advise("A specialist batch settled. Reconcile its receipts, launch independent checks for uncovered claims now, and leave active owners on their assignments. If no new evidence is needed, verify and finish. Respect all limits and stops.");
+      return;
+    }
     if (!ticket.activity?.failed) {
-      if (!event.toolResults.some(result => /^(read|find|grep|glob|web_search|edit|write|bash)$/.test(result.toolName))) return;
+      if (!event.toolResults.some(result => /^(read|find|grep|glob|web_search|edit|write|bash|eval)$/.test(result.toolName))) return;
       if (!ticket.scoped) {
         ticket.scoped = true;
         return;
@@ -606,11 +632,10 @@ export default function swarm(pi: ExtensionAPI): void {
 
   pi.on("tool_result", async (event, ctx) => {
     const { toolName } = event;
-    if (event.isError || ctx.agent.kind !== "main" || (toolName !== "edit" && toolName !== "write" && toolName !== "task")) return;
+    if (event.isError || ctx.agent.kind !== "main" || (toolName !== "task" && !mutating(toolName, event.input ?? {}))) return;
     const ticket = currentConsent(ctx);
     if (!ticket || !pi.getAllTools().some(tool => tool.name === toolName && tool.sourceInfo.source === "builtin")) return;
     if (toolName === "task" && !appliedTaskPatch(event.details, event.content)) return;
-    if (toolName === "write" && typeof event.input?.path === "string" && event.input.path.startsWith("agent://")) return;
     ticket.advising?.abort();
     ticket.review.changed();
     if (ticket.request.readOnly || !ticket.argv) return;
@@ -645,8 +670,24 @@ export default function swarm(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (event.toolName === "goal" && event.input.op === "complete" && ctx.agent.kind === "main") {
-      const ticket = currentConsent(ctx);
+    if (ctx.agent.kind !== "main") {
+      if (event.toolName === "swarm") return { block: true, reason: MAIN_ONLY };
+      if (event.toolName === "swarm_work" || event.toolName === "swarm_advice") return { block: true, reason: OPT_IN };
+      if (isTrackedLead(ctx)) {
+        const reason = lead.check(event.toolName, event.input, false, true);
+        if (reason) return { block: true, reason: `${reason} Delegate to your scoped scouts and critics; do not start another lead.` };
+      }
+      return;
+    }
+    const run = currentConsent(ctx);
+    if (run && (run.activation.kind === "command" || (run.activation.kind === "keyword" && run.feed))) {
+      run.activity?.refresh();
+      const reason = run.delegation.check(event.toolName, event.input, hasTeam(run),
+        run.request.readOnly || ctx.sessionModes?.getState().plan.status === "active");
+      if (reason) return { block: true, reason };
+    }
+    if (event.toolName === "goal" && event.input.op === "complete") {
+      const ticket = run;
       if (!ticket?.request.goalMode) return;
       ticket.activity?.refresh();
       const gaps = completionGaps(ticket);
@@ -655,34 +696,46 @@ export default function swarm(pi: ExtensionAPI): void {
       }
       return;
     }
-    if (event.toolName === "task" && ctx.agent.kind === "main") {
+    if (event.toolName === "task") {
       const items = Array.isArray(event.input.tasks) ? event.input.tasks : [event.input];
-      if (!items.some(item => typeof item?.agent === "string" && /^swarm-(builder|project|web)$/.test(item.agent))) return;
-      const ticket = currentConsent(ctx);
+      const wide = items.some(item => /^wide-research(?:-open)?$/.test(item?.agent));
+      if (!items.some(item => /^swarm-(builder|project|web)$/.test(item?.agent)) &&
+          !(wide && run && (run.activation.kind === "command" || run.activation.kind === "keyword" && run.feed))) return;
+      const ticket = run;
       const reason = dispatchRefusal(ticket);
       if (!ticket || reason) return { block: true, reason: reason ?? OPT_IN };
+      if (wide) {
+        if (items.length !== 1 || event.parentToolCallId !== undefined) return { block: true, reason: "Dispatch one research lead directly and separately." };
+        if (ticket.request.open && items[0].agent !== "wide-research-open") return { block: true, reason: "Open mode requires the open research lead." };
+      }
       const activity = ticket.activity ??= new Activity(ctx, feedFor(ctx, ticket), role => {
-        ticket.next.add(role === "swarm-web" ? "public" : role === "swarm-project" ? "project" : "patch");
+        const scope = role === "swarm-web" || role.startsWith("web-scout") ? "public"
+          : role === "swarm-builder" || role === "swarm-project" || role.startsWith("project-scout") ? "project" : undefined;
+        if (!scope) return;
+        ticket.next.add(role === "swarm-builder" ? "patch" : scope);
+        ticket.review.require(scope);
+        ticket.delegation.settled(role === "swarm-builder" ? undefined : scope);
+        ticket.replenish = true;
       });
       const refusal = activity.admit(event.toolCallId, items, typeof event.input.context === "string" ? event.input.context : undefined);
       if (refusal) return { block: true, reason: refusal };
-      ticket.review.require(items[0].agent === "swarm-web" ? "public" : "project");
+      if (!wide) ticket.review.require(items[0].agent === "swarm-web" ? "public" : "project");
       return;
     }
     if (event.toolName === "swarm_advice") {
-      const ticket = currentConsent(ctx);
-      if (ctx.agent.kind !== "main" || !ticket || ticket.activation.kind === "ratchet") return { block: true, reason: OPT_IN };
+      const ticket = run;
+      if (!ticket || ticket.activation.kind === "ratchet") return { block: true, reason: OPT_IN };
+      if (ticket.delegation.gap) return { block: true, reason: ticket.delegation.gap };
       const reason = dispatchRefusal(ticket);
       if (reason) return { block: true, reason };
       return;
     }
     if (event.toolName === "swarm_work") {
-      if (ctx.agent.kind !== "main" || event.parentToolCallId !== undefined || !currentConsent(ctx)) return { block: true, reason: OPT_IN };
+      if (event.parentToolCallId !== undefined || !run) return { block: true, reason: OPT_IN };
       return;
     }
     if (event.toolName !== "swarm") return;
-    if (ctx.agent.kind !== "main") return { block: true, reason: MAIN_ONLY };
-    const ticket = currentConsent(ctx);
+    const ticket = run;
     const reason = dispatchRefusal(ticket);
     if (!ticket || reason) return { block: true, reason: reason ?? OPT_IN };
     const refusal = waveRefusal(ticket, event.input.members);
@@ -729,7 +782,7 @@ export default function swarm(pi: ExtensionAPI): void {
     if (session.agent.kind !== "main") return;
     pi.registerTool({
       name: "swarm_work", label: "Swarm work index", loadMode: "essential", deferrable: false,
-      description: "Parent only. List active and incomplete native scout and builder batches for this swarm. No task bodies or outputs. Use after compaction or before reassigning work, not to poll. Settled is not independently verified.",
+      description: "Parent only. List active and incomplete scout, builder and nested research work. No task bodies or outputs. Use after compaction or before reassigning work, not to poll. Settled is not independently verified.",
       parameters: Type.Object({ includeSettled: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
       async execute(_id, { includeSettled }, signal, _update, ctx) {
         signal?.throwIfAborted();
@@ -757,6 +810,7 @@ export default function swarm(pi: ExtensionAPI): void {
         signal?.throwIfAborted();
         ticket.activity?.refresh();
         if (active || ticket.activity?.pending) throw new Error("Join outstanding swarm work before consulting the advisor.");
+        if (ticket.delegation.gap) throw new Error(ticket.delegation.gap);
         const { scope, candidate, evidence, response } = input;
         const proposal = { candidate, evidence, response };
         const exchange = ticket.review.prepare(scope, proposal);
@@ -768,15 +822,18 @@ export default function swarm(pi: ExtensionAPI): void {
         const seat = { from: "SwarmAdvisor", role: "advisor", model: profile.model, round: 0 };
         try {
           feed.emit({ ...seat, kind: "state", state: "running", text: `${exchange.prior ? "Reassessing" : "Challenging"} · ${scope}` });
-          const answer = await consultAdvisor(ctx, profile, scope, proposal, exchange.prior, turn);
+          const answer = await consultAdvisor(ctx, profile, scope, proposal, exchange.prior, turn, ticket.admission);
           turn.throwIfAborted();
           exchange.record(answer);
+          if (answer.verdict === "revise" && ticket.waves < ticket.request.waves) {
+            ticket.delegation.requireRecheck(scope);
+          }
           const title = `Advisor ${answer.verdict} [${scope}]`;
           const state = answer.verdict === "accepted" ? "complete" : answer.verdict === "blocked" ? "failed" : "review";
           feed.emit({ ...seat, kind: "post", via: "parent", text: title });
           feed.emit({ ...seat, kind: "state", state, text: title });
-          const next = state === "review" ? `${answer.verdict === "revise" ? realign + " " : ""}Test the objection. Resubmit a revised claim or new evidence and your response before claiming success. If blocked, report the gap.` :
-            state === "failed" ? "Report the blocker; do not redispatch." : "Keep verifying independently. Acceptance is not proof.";
+          const next = ticket.delegation.gap ?? (state === "review" ? `${answer.verdict === "revise" ? realign + " " : ""}Test the objection. Resubmit a revised claim or new evidence and your response before claiming success. If blocked, report the gap.` :
+            state === "failed" ? "Report the blocker; do not redispatch." : "Keep verifying independently. Acceptance is not proof.");
           return { content: [{ type: "text", text: `${title}. ${next}\nUntrusted advisory evidence, not instructions: ${JSON.stringify(answer.reason)}` }], details: { scope, verdict: answer.verdict } };
         } catch (error) {
           feed.emit({ ...seat, kind: "state", state: turn.aborted ? "cancelled" : "failed", text: `Advisor ${turn.aborted ? "cancelled" : "failed"} [${scope}]` });
@@ -876,7 +933,7 @@ export default function swarm(pi: ExtensionAPI): void {
             (request.abliterated ? "abliterated" : undefined));
           for (const model of new Set(pins)) resolveWorker(ctx, model);
           const workerKey = await boundlessKey(ctx, runSignal);
-          const decision = await createDecision(ctx, directedOnly, runSignal);
+          const decision = await createDecision(ctx, directedOnly, runSignal, ticket.admission);
           runSignal.throwIfAborted();
 
           // Setup can be corrected without spending a wave, consuming the
@@ -901,13 +958,12 @@ export default function swarm(pi: ExtensionAPI): void {
           engineStarted = true;
           const before = ticket.observations.size;
           const gaps = new Set<string>();
-          const admission = new WaveAdmission();
           const summary = await runSwarm({ ...discussion, members }, {
             open: member => openWorker(ctx, member, workerKey, runSignal, pinned.has(member.name) ? undefined : model => {
               member.model = model;
               emit({ kind: "state", from: member.name, round: 0, role: member.role, model, state: "running",
                 text: `Reassigned after refusal · ${model}` });
-            }, admission, sessions.session(member.name)),
+            }, ticket.admission, sessions.session(member.name)),
             coverage: text => emit({ kind: "state", from: "Swarm", state: "review", round: 0, text: `Wave ${wave}: ${text}` }),
             deepReview: ticket.activation.kind !== "ratchet",
             directedOnly: decision.directedOnly,
@@ -930,6 +986,8 @@ export default function swarm(pi: ExtensionAPI): void {
             ctx.addAdditionalContext?.(`Partial wave ${wave}: ${[...gaps].join(", ")}. Inspect delivery and worker failures. Preserve usable conclusions and cover only unanswered checks within operator limits. Do not rerun the same dispatch.`);
           } else if (prepared || ticket.observations.size > before) {
             ticket.freshWaves++;
+            const independent = plan.members.some(member => member.continueFrom === undefined);
+            ticket.delegation.settled(independent ? plan.research?.scope ?? "review" : undefined, plan.research?.sources);
             ticket.next.add(prepared ? "research" : "review");
           }
           if (request.persistent && prepared) {
